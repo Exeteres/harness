@@ -3,9 +3,13 @@
   home-manager,
   module,
 }: let
-  profile = settings:
+  freePkgs = import pkgs.path {
+    inherit (pkgs.stdenv.hostPlatform) system;
+    config.allowUnfree = false;
+  };
+  profile = profilePkgs: settings:
     (home-manager.lib.homeManagerConfiguration {
-      inherit pkgs;
+      pkgs = profilePkgs;
       modules = [
         module
         {
@@ -18,20 +22,25 @@
         }
       ];
     }).config;
-  disabled = profile {};
-  headless = profile {
+  disabled = profile freePkgs {};
+  headless = profile freePkgs {
     enable = true;
     desktop.enable = false;
     settings.default_agent = "plan";
   };
-  full = profile {enable = true;};
+  workshopPlugin = import ../plugins/workshop {
+    inherit pkgs;
+    configFile = "/run/workshop-test.json";
+  };
+  full = profile pkgs {
+    enable = true;
+    workshop.enable = true;
+    workshop.configFile = "/run/workshop-test.json";
+  };
 in {
   workshop = import ./workshop.nix {
     inherit pkgs;
-    plugin = import ../plugins/workshop {
-      inherit pkgs;
-      configFile = "/run/workshop-test.json";
-    };
+    plugin = workshopPlugin;
   };
   cli = assert !disabled.programs.opencode.enable;
   assert !(disabled.xdg.configFile ? "opencode/AGENTS.md");
@@ -39,14 +48,23 @@ in {
       profile=${headless.home.path}
       config=${headless.home-files}/.config/opencode
       test ! -e "$profile/bin/opencode-desktop"
+      test ! -e "$profile/bin/yc"
+      test ! -e "$profile/bin/scrcpy"
       export HOME="$TMPDIR"
       "$profile/bin/opencode" --version
       cmp ${../assets/_AGENTS.md} "$config/AGENTS.md"
-      jq -e '.default_agent == "plan"' "$config/opencode.json"
+      jq -e '.default_agent == "plan" and (.plugins | length == 1 and (.[0] | contains("exetrouter-opencode-server")))' "$config/opencode.json"
       touch "$out"
     '';
-  desktop = pkgs.runCommand "harness-desktop" {} ''
+  desktop = pkgs.runCommand "harness-desktop" {nativeBuildInputs = [pkgs.jq];} ''
     profile=${full.home.path}
+    config=${full.home-files}/.config/opencode
+    test -x "$profile/bin/yc"
+    test -x "$profile/bin/scrcpy"
+    jq -e --arg workshop "${workshopPlugin}" '
+      .plugins | length == 2 and index($workshop) != null and any(contains("exetrouter-opencode-server"))
+    ' "$config/opencode.json"
+    cmp ${../plugins/workshop/server/guidance.md} ${workshopPlugin}/guidance.md
     test -x "$profile/bin/opencode-desktop"
     test -x "$profile/bin/opencode"
     find -L "$profile/share/applications" -name '*.desktop' -exec grep -l 'Exec=.*opencode-desktop' {} + | grep .

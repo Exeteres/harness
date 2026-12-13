@@ -1,9 +1,19 @@
 # Workshop integration
 
-The harness loads the Workshop plugin in OpenCode V2. `default.nix` packages
-the TypeScript sources in `server/` and a background runner. There is no
-separate Workshop CLI. Set `programs.harness.workshop.configFile` to the absolute
-runtime path of a JSON file containing `functionId`, `organizationId`, and `login`.
+Workshop is disabled by default. Enable it only in Rebecca's Home Manager
+configuration, alongside `programs.harness.enable = true;`:
+
+```nix
+programs.harness.workshop.enable = true;
+```
+
+This registers the OpenCode V2 plugin, loads its guidance and installs its
+dependencies. ExetRouter works independently. `default.nix` packages the
+TypeScript sources in `server/` and a background runner. There is no separate
+Workshop CLI.
+
+Set `programs.harness.workshop.configFile` to the absolute runtime path of a
+JSON file containing `functionId`, `organizationId`, and `login`.
 The host provisions this file. If the option is unset, the plugin uses
 `WORKSHOP_CONFIG` in the OpenCode service environment. Keep
 credentials out of the Nix store. The local YC profile must have Function invocation and OS

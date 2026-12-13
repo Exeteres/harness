@@ -1,0 +1,14 @@
+#!/bin/sh
+cat > "$WORKSHOP_TEST_REQUEST"
+cat "$WORKSHOP_TEST_REQUEST" >> "$WORKSHOP_TEST_REQUEST.calls"
+printf '\n' >> "$WORKSHOP_TEST_REQUEST.calls"
+if [ -f "$WORKSHOP_TEST_RESPONSE.once" ]; then
+  cat "$WORKSHOP_TEST_RESPONSE.once" >&2
+  rm "$WORKSHOP_TEST_RESPONSE.once"
+  exit 1
+fi
+if [ -f "$WORKSHOP_TEST_RESPONSE.error" ]; then
+  cat "$WORKSHOP_TEST_RESPONSE.error" >&2
+  exit 1
+fi
+cat "$WORKSHOP_TEST_RESPONSE"

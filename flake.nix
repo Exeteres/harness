@@ -4,8 +4,9 @@
   inputs = {
     nixpkgs.url = "nixpkgs/nixos-unstable";
     exetrouter = {
-      url = "github:mocki-toki/exetrouter/v0.13.0";
-      flake = false;
+      url = "github:mocki-toki/exetrouter/7927907eb0b33da75ea22ba970bdd12f068fff18";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.home-manager.follows = "home-manager";
     };
     home-manager = {
       url = "github:nix-community/home-manager";

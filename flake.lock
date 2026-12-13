@@ -1,19 +1,26 @@
 {
   "nodes": {
     "exetrouter": {
-      "flake": false,
+      "inputs": {
+        "home-manager": [
+          "home-manager"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
       "locked": {
-        "lastModified": 1797094694,
-        "narHash": "sha256-qlrEjrQSw8vusN1njodaDYsaYqePZ5+Ot0yaHU2bJto=",
+        "lastModified": 1797199447,
+        "narHash": "sha256-IDaVuoXz9yvRokimuSQEVH/lqjpSmW7dDcVfDe2ltfY=",
         "owner": "mocki-toki",
         "repo": "exetrouter",
-        "rev": "b2376c2f827e400301d3c6949abd2134d03beb94",
+        "rev": "7927907eb0b33da75ea22ba970bdd12f068fff18",
         "type": "github"
       },
       "original": {
         "owner": "mocki-toki",
-        "ref": "v0.13.0",
         "repo": "exetrouter",
+        "rev": "7927907eb0b33da75ea22ba970bdd12f068fff18",
         "type": "github"
       }
     },

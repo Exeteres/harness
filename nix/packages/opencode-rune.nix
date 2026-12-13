@@ -17,6 +17,7 @@
   wayland,
   opencode,
   dashboard,
+  dashboardClient ? "${dashboard.client}/bin/exr",
 }:
 stdenv.mkDerivation (finalAttrs: {
   pname = "opencode-rune";
@@ -58,7 +59,7 @@ stdenv.mkDerivation (finalAttrs: {
 
   postFixup = ''
     wrapProgram "$out/bin/opencode-desktop" \
-      --set-default EXR_RUNE_BINARY ${dashboard.client}/bin/exr \
+      --set-default EXR_RUNE_BINARY ${dashboardClient} \
       --set-default EXR_NO_UPDATE_CHECK 1 \
       --add-flags "--plugin-dir ${dashboard}"
   '';

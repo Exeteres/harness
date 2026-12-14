@@ -1,6 +1,6 @@
 import type { ChangedFile, Comparison, Mode, ProviderInfo, Worktree } from "../shared/provider.ts"
 import type { ActionTarget, DiscardPlan } from "../shared/actions.ts"
-import type { Output, ReviewRow } from "../shared/rpc.ts"
+import type { Output, ReviewProgress, ReviewRow } from "../shared/rpc.ts"
 import type { DraftFile } from "./attachments.ts"
 import type { Anchor, IssueSummary, SessionRef, Status } from "../shared/types.ts"
 import type { sessionsFor } from "./sessions.ts"
@@ -39,6 +39,11 @@ const modes = [
 const contextLimit = 10000
 const immediate = { enter: "none", exit: "none", layout: false } as const
 
+function progressText({ stage, done, total }: ReviewProgress) {
+  if (!(done >= 0 && done < total)) return ""
+  return `${stage === "indexing" ? "Indexing worktrees" : "Loading changes"} · ${Math.floor(100 * done / total)}%`
+}
+
 function originalText(anchor: Anchor) {
   return [anchor.before, anchor.excerpt, anchor.after].filter(line => line !== undefined).join("\n")
 }
@@ -58,6 +63,8 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   // The first render precedes feed readiness and the deferred providers call.
   let enumerating = true
   const discovering = new Set<string>()
+  let discoveryTotal = 0, received = 0, activity = ""
+  let inspection = -1, completedReads = 0
   const retries = new Map<string, () => void>()
   let files: ChangedFile[] = [], file: ChangedFile | undefined, comparison: Comparison | undefined
   let target: Target | undefined, requested: Anchor | undefined, draft: Anchor | undefined
@@ -163,9 +170,22 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     }
   }
 
+  function beginInspection() {
+    completedReads = 0
+    inspection = ++generation
+    return inspection
+  }
+
+  // Context and recovery reads are conditional. Count only completed reads
+  // and the one known next request, never speculative work.
+  function nextRead() {
+    completedReads++
+    if (!activity && !discovering.size) redraw()
+  }
+
   function job(work: (current: () => boolean) => Promise<void>, recover = true) {
     reading = undefined
-    const token = ++generation
+    const token = beginInspection()
     const current = () => token === generation
     loading = true
     error = ""
@@ -179,7 +199,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         else if (recover && stale) refresh(requested, draft, false, tree?.worktreeId, file?.path)
         else error = String(reason)
       } finally {
-        if (current()) { loading = false; expanding = ""; redraw() }
+        if (current()) { inspection = -1; loading = false; expanding = ""; redraw() }
       }
     })
   }
@@ -214,12 +234,14 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     if (!current()) return
     if (initial.binary) return inspect(current, root, snapshot, { ...change, binary: true })
     const context = provider.capabilities?.contextExpansion === true && !initial.truncated ? 4 : 3
+    if (context !== 3) nextRead()
     const probe = context === 3 ? initial : await client.call("diff", { ...query, context })
     if (!current()) return
     const nextTarget = { ...snapshot, providerId: provider.id, repositoryId: root.repositoryId, worktreeId: root.worktreeId,
       path: change.path, oldPath: change.oldPath, status: change.status }
     const limited = !!(initial.truncated || probe.truncated)
     const nextWidth = previous && !limited && context === 4 ? Math.max(width, context) : context
+    if (nextWidth > context) nextRead()
     const wide = nextWidth > context ? await client.call("diff", { ...query, context: nextWidth }) : probe
     if (!current()) return
     if (wide.binary || (wide.truncated && !limited)) throw new Error("More context is unavailable for this file.")
@@ -247,6 +269,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     if (requested && context === 4 && !truncated && locateAnchor(requested, target, rows).stale) {
       const count = Math.min(contextLimit, Math.max(3, prefs.Get().context || 3))
       if (count <= 3) return
+      nextRead()
       const wider = await client.call("diff", { ...query, context: count + 1 })
       if (!current() || wider.truncated || wider.binary) return
       const next: Expansions = {}
@@ -276,7 +299,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   // The client owns the cursor, lease and reconnect generation. Only fetch the
   // selected patch; all listings (including folded roots) arrive on the signal.
   function readTracked(root: Worktree, snapshot: Comparison, change?: ChangedFile) {
-    const token = ++generation
+    const token = beginInspection()
     reading = snapshot.comparisonId
     expanding = error = ""
     loading = !target
@@ -290,7 +313,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         if (target) staleView = String(reason)
         else error = String(reason)
       } finally {
-        if (current()) { reading = undefined; loading = false; redraw() }
+        if (current()) { inspection = -1; reading = undefined; loading = false; redraw() }
       }
     })
   }
@@ -366,13 +389,21 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       changed = true
     }
     const pending = !page.complete || page.more
+    received = (page.reset ? 0 : received) + page.rows.length
+    const before = activity
+    activity = page.progress ? progressText(page.progress) : pending ? progressText({ stage: "indexing",
+      done: page.remaining ? received : 0, total: page.remaining ? received + page.remaining : 1 }) : ""
+    if (!page.more) received = 0
     if (resetSeen && !pending) {
       for (const id of tracked.keys()) if (!resetSeen.has(id)) { tracked.delete(id); changed = true }
       resetSeen = undefined
     }
     const errors = page.errors.map(e => `${e.providerId}: ${e.message}`)
     const retry = page.reset && !!(staleView || error)
-    if (!changed && !retry && pending === enumerating && JSON.stringify(errors) === JSON.stringify(discoveryErrors)) return
+    if (!changed && !retry && pending === enumerating && JSON.stringify(errors) === JSON.stringify(discoveryErrors)) {
+      if (before !== activity) redraw()
+      return
+    }
     enumerating = pending
     discoveryErrors = errors
     retries.clear()
@@ -383,12 +414,20 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     redraw()
   }
   client.reviewChanged?.Connect(receive)
+  client.reviewSync?.Connect((next, active) => {
+    if (mode !== next) return
+    received = 0
+    activity = active ? progressText({ stage: "indexing", done: 0, total: 1 }) : ""
+    redraw()
+  })
 
   function watch(next: Mode) {
     if (mode !== next) {
       // Keep the hierarchy while the new mode warms, never its old handles.
       for (const [id, row] of tracked) tracked.set(id, { tree: row.tree })
       resetSeen = undefined
+      activity = ""
+      received = 0
       enumerating = true
       mode = next
     }
@@ -416,6 +455,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     const preferred = mode
     const inspector = ++generation
     discovering.clear()
+    discoveryTotal = 0
     retries.clear()
     loading = !!root
     error = ""
@@ -425,6 +465,8 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     const failures = new Map<string, string[]>()
     function load(providerId: string) {
       if (epoch !== discovery || discovering.has(providerId)) return
+      if (!discovering.size) discoveryTotal = 0
+      discoveryTotal++
       discovering.add(providerId)
       retries.delete(providerId)
       redraw()
@@ -533,6 +575,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       controls.sessions.observe(root)
       const snapshot = await client.call("resolve", { mode, repositoryId: tree.repositoryId, worktreeId: root })
       if (!current()) return
+      nextRead()
       const changes = await client.call("files", { comparisonId: snapshot.comparisonId })
       if (!current()) return
       comparison = snapshot
@@ -542,6 +585,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         if (!discardedPath || path !== discardedPath) error = "The file is no longer in this comparison."
         return
       }
+      nextRead()
       await inspect(current)
     }
   }
@@ -573,17 +617,23 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   }
 
   let selectionRevision = 0
-  function capture(segments: Position[], pointer: boolean) {
+  let activeStart = false
+  function capture(segments: Position[], pointer: boolean, activeRow?: number) {
     const revision = ++selectionRevision
     if (!target || loading) return
     try {
       const anchor = selectionAnchor(target, rows, segments)
       if (!anchor) { if (segments.length) throw new Error("Select a continuous range of visible diff text."); return }
+      const backwards = segments.length > 1 && activeRow === segments[0].row
       if (!draft || error || draftKey(draft) !== draftKey(anchor) || draft.excerpt !== anchor.excerpt) {
         controls.close()
         requested = undefined
         draft = JSON.parse(JSON.stringify(anchor)) as Anchor
+        activeStart = backwards
         error = ""
+        redraw()
+      } else if (activeStart !== backwards) {
+        activeStart = backwards
         redraw()
       }
       const active = draft
@@ -608,7 +658,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       ui.text(originalText(anchor), { mono: true, selectable: true, size: 12 })])
   }
 
-  function editor(anchor: Anchor, archived: boolean) {
+  function editor(anchor: Anchor, archived: boolean, compact: boolean) {
     const label = `${anchor.path} · ${anchorLabel(anchor)}`
     const key = draftKey(anchor)
     function dismiss() {
@@ -617,10 +667,13 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       if (client.feed.tracking && staleView) reconcileSelection()
       redraw()
     }
-    return ui.col({ ...immediate, key: draftKey(anchor), fill: "surface-1", pad: 10, gap: 6, maxW: 760, minW: 0, maxH: 260, scrollY: true }, [
-      ui.row({ gap: 6, align: "center" }, [
+    // The native composer owns its surface and input sizing. Only scroll the
+    // whole dock when the inspector cannot fit it alongside visible code.
+    return ui.col({ ...immediate, key, w: "full", minW: 0, minH: 0, shrink: true, raise: true, scrollY: true,
+      px: compact ? 8 : 12, pt: 4, pb: compact ? 6 : 10, gap: 4 }, [
+      ui.row({ gap: 6, align: "center", shrink: false }, [
         ui.text(archived ? `Archived context · ${anchor.worktreeId} · ${anchor.mode} · ${label} · ${anchor.snapshotId}` : label,
-          { grow: 1, size: 12, color: "text-strong", maxLines: 1, help: label }),
+          { grow: 1, minW: 0, size: 12, color: "text-strong", maxLines: 1, help: label }),
         ui.iconButton({ key: "focus-draft", icon: "comment", size: "small", label: "Focus draft", help: "Focus draft",
           disabled: controls.pending?.(key), onPress: () => { if (draft === anchor) controls.focus(key, anchor) } }),
         button("Hide draft", dismiss, controls.pending?.(key)),
@@ -630,7 +683,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     ])
   }
 
-  function diff(id: string, issues: IssueSummary[], height: number, active?: IssueSummary) {
+  function diff(id: string, issues: IssueSummary[], height: number, active?: IssueSummary, selection?: Position[]) {
     const inline = new Map<number, UiNode[]>()
     const detached: UiNode[] = []
     const highlights: (Position & { kind: "draft" | "selected" | "open" | "resolved"; group: string })[] = []
@@ -650,7 +703,15 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       if (kind === "selected") revealRow = end
       inline.set(end, [...(inline.get(end) || []), content])
     }
-    if (draft && !id && !locateAnchor(draft, target!, rows).stale) insert(draft, "draft", editor(draft, false))
+    let keepVisibleRange: UiDiffVisibleRange | undefined
+    if (draft && selection?.length) {
+      const group = draftKey(draft)
+      highlights.push(...selection.map(point => ({ ...point, kind: "draft" as const, group })))
+      const startRow = selection[0].row, endRow = selection.at(-1)!.row
+      // The host measures actual row bounds after the dock and inline cards
+      // lay out. Keep the token stable so normal redraws respect user scroll.
+      keepVisibleRange = { key: group, startRow, endRow, activeRow: activeStart ? startRow : endRow }
+    }
     // Reveal targets a row, not a child. Place the selected discussion first
     // even if other inline or detached cards share that row.
     const selected = active?.anchor ?? requested
@@ -689,11 +750,12 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       else children[end.after] = ui.col({ gap: 6 }, detachedSelection ? [...detached, children[end.after]] : [children[end.after], ...detached])
     }
     const snapshot = rows
-    return ui.selectableDiff({ key: `diff:${tree!.worktreeId}:${mode}:${file!.path}`, grow: 1, path: file!.path,
+    return ui.selectableDiff({ key: `diff:${tree!.worktreeId}:${mode}:${file!.path}`, grow: 1, minH: selection ? 44 : 0, path: file!.path,
+      ...(keepVisibleRange && { keepVisibleRange }),
       ...(revealRow !== undefined && { revealRow, revealKey: `${id}:${navigation}` }),
       rows: displayed, highlights, onSelect: event => {
         if (snapshot !== rows || !event.segments || event.selectionSource === "programmatic") return
-        capture(event.segments, event.selectionSource === "pointer")
+        capture(event.segments, event.selectionSource === "pointer", event.activeRow)
       } }, children)
   }
 
@@ -741,7 +803,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         ])
       }),
       ui.row({ grow: 1, shrink: false, justify: "end", align: "center", gap: 4 }, [
-        note(waiting || unavailable ? "… worktrees" : `${trees.length} worktrees`),
+        ...(!waiting && !unavailable ? [note(`${trees.length} worktrees`)] : []),
         ui.iconButton({ icon: "outline-rotate-clockwise", label: "Refresh", help: "Refresh worktrees and changes", size: "small",
           disabled: loading, onPress: () => {
             client.refresh()
@@ -754,7 +816,6 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       ui.text(discardResult.message, { size: 12, grow: 1, wrap: true, selectable: true, color: discardResult.success ? "status-success" : "status-warning" }),
       button("Dismiss", () => { discardResult = undefined; redraw() }),
     ]))
-    if (discovering.size) nodes.push(note(`Loading worktrees: ${[...discovering].join(", ")}…`))
     if (error || discoveryErrors.length) nodes.push(ui.col({ ...immediate, mx: px, my: 6, pad: 8, radius: 6, fill: "status-warning-bg", maxH: 80, scrollY: true }, [
       ui.text([...new Set([...discoveryErrors, error].filter(Boolean))].join("\n"), { size: 12, color: "status-warning", wrap: true, selectable: true }),
       ...[...retries].map(([id, retry]) => button(`Retry ${id}`, retry)),
@@ -772,8 +833,9 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
             ui.text(`−${rows.filter(r => r.kind === "delete").length}`, { size: 12, color: "status-danger" })] : []),
         ]))
       }
-      if (loading && !expanding) main.push(ui.col({ ...immediate, pad: 20, align: "center" }, [note("Loading changes…")]))
-      else if (target) {
+      if (loading && !expanding) return main
+      const location = !id && draft && target ? locateAnchor(draft, target, rows) : undefined
+      if (target) {
         if (staleView) main.push(note(`Stale · ${staleView} Showing the original snapshot.`))
         if (truncated) main.push(note("Truncated patch · Some lines and discussions may be missing."))
         const active = id ? issues.find(issue => issue.id === id) : undefined
@@ -788,7 +850,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
               maxLines: 1, help: originalText(anchor) }),
           ]))
         }
-        main.push(diff(id, issues, height, active))
+        main.push(diff(id, issues, height, active, location?.positions))
       } else if (file?.binary) {
         main.push(note("Binary file"))
         if (comments && !id) main.push(ui.col({ grow: 1, scrollY: true }, issues.flatMap(issue => [archive(issue.anchor!),
@@ -801,21 +863,35 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         if (requested) main.push(archive(requested))
         main.push(controls.thread(id))
       }
-      if (!id && draft && !loading && (!target || locateAnchor(draft, target, rows).stale)) main.push(editor(draft, true))
+      if (!id && draft) {
+        if (!target) main.push(ui.spacer({ grow: 1 }))
+        main.push(editor(draft, !location || location.stale, paneWidth <= 600))
+      }
       return main
     }
     const compact = !narrow && paneWidth <= 600
     const sidebar = ui.col({ ...immediate, key: "review-tree", ...(narrow ? { h: 120 } : { w: compact ? 150 : Math.round(paneWidth * 0.34) }),
       px: compact ? 3 : 8, py: 10, fill: "bg-weak", label: "Worktrees" }, [browser.render({ trees, mode, tree, file, files, comparison, compact,
         tracked: client.feed.tracking ? tracked : undefined,
-        emptyMessage: pending ? "Loading worktrees…" : unavailable ? "Worktrees unavailable." : undefined })])
+        emptyMessage: pending ? "" : unavailable ? "Worktrees unavailable." : undefined })])
     const inspector = ui.frame({ ...immediate, key: "review-inspector", direction: "col", instantChanges: true, hoverTransition: "instant",
       grow: 1, minW: 0, minH: 0, label: "Diff inspector" }, inspectorContent())
     const panes = [sidebar, ui.divider({ vertical: !narrow }), inspector]
+    function footerProgress() {
+      if (!started || !client.feed.ready) return ""
+      if (client.feed.tracking && activity) return activity
+      if (!client.feed.tracking && pending) return progressText({ stage: "indexing",
+        done: discoveryTotal - discovering.size, total: discoveryTotal || 1 })
+      if (inspection === generation) return progressText({ stage: "loading", done: completedReads, total: completedReads + 1 })
+      const listings = !client.feed.tracking && browser.progress()
+      return listings ? progressText({ stage: "loading", ...listings }) : ""
+    }
+    const progress = footerProgress()
     nodes.push(narrow ? ui.col({ grow: 1, minH: 0 }, panes) : ui.row({ grow: 1, minH: 0 }, panes),
-      ui.divider({}), ui.row({ px: 12, py: 6, justify: "between" }, [
-        ui.text(currentMode?.[2] || mode, { size: 10, color: "text-weak" }),
-        ...(narrow ? [] : [ui.text("Select text to comment", { size: 10, color: "text-weak" })]),
+      ui.divider({}), ui.frame({ ...immediate, key: "review-footer", direction: "row", instantChanges: true, hoverTransition: "instant",
+        px: narrow ? 6 : 12, py: 6, gap: 6, align: "center", shrink: false }, [
+        ui.text(currentMode?.[2] || mode, { size: 10, color: "text-weak", grow: 1, minW: 0, wrap: true }),
+        ...(progress ? [ui.text(progress, { ...immediate, size: 10, color: "text-weak", tabular: true, shrink: false })] : []),
       ]))
     return ui.col({ grow: 1, minH: 0 }, nodes)
   }

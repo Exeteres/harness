@@ -60,6 +60,53 @@ function fixture(initial: Worktree[], overrides: Partial<TrackingOptions> = {}) 
   }
 }
 
+test("progress counts settled providers then eligible roots, including queued jobs and excluding suspended work", async () => {
+  const late = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+  const mounted = [tree("a"), tree("b"), tree("c")]
+  const f = fixture([...mounted, tree("other", "two")], {
+    concurrency: 1,
+    async inventory(id) {
+      if (id === "two") { await late.promise; return { worktrees: [] } }
+      return { worktrees: [...mounted, { ...tree("offline"), availability: "unavailable" }] }
+    },
+    async files({ comparisonId }) {
+      if (comparisonId.startsWith("b:")) await finish.promise
+      return { files: [] }
+    },
+  })
+  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 0, total: 2 })
+  await f.advance()
+  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 1, total: 2 })
+  late.resolve()
+  await f.advance()
+  expect(f.tracker.progress()).toEqual({ stage: "loading", done: 1, total: 3 })
+  finish.resolve()
+  await f.advance()
+  expect(f.tracker.progress()).toBeUndefined()
+  await f.tracker.stop()
+})
+
+test("a failed read settles before backoff; a retry is active only until cancelled", async () => {
+  let attempts = 0
+  const retry = Promise.withResolvers<void>()
+  const f = fixture([tree("a")], { async files() {
+    if (!attempts++) throw new Error("transient")
+    await retry.promise
+    return { files: [] }
+  } })
+  await f.advance()
+  expect(f.tracker.progress()).toBeUndefined()
+  await f.advance(1000)
+  expect(f.tracker.progress()).toEqual({ stage: "loading", done: 0, total: 1 })
+  f.state.trees = []
+  f.tracker.setMode("branch")
+  await f.advance()
+  expect(f.tracker.progress()).toBeUndefined()
+  retry.resolve()
+  await f.tracker.stop()
+  expect(f.tracker.progress()).toBeUndefined()
+})
+
 test("preloads every mounted checkout without expansion and tracks membership in a large inventory", async () => {
   const trees = Array.from({ length: 1095 }, (_, i) => tree(String(i)))
   for (const t of trees.slice(2)) t.availability = "unavailable"

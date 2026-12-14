@@ -3,13 +3,14 @@ import { lstat, readFile } from "node:fs/promises"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import type { ChangedFile, Comparison, Mode, ProviderFailure, ProviderMethods, Worktree } from "../../shared/provider.ts"
 import { reviewPath } from "./paths.ts"
+import type { ReviewProgress } from "../../shared/rpc.ts"
 
 type Read<K extends keyof ProviderMethods> = (input: ProviderMethods[K][0], signal: AbortSignal) => Promise<ProviderMethods[K][1]>
 type Scope = { tree: Worktree; mode: Mode; generation: number }
 type Listing = ProviderMethods["worktree.list"][1]
 type Diff = ProviderMethods["comparison.diff"][1]
 export type TrackedListing = { comparison: Comparison; files: ChangedFile[]; error?: string }
-type Warm = (tree: Worktree, mode: Mode, previous: string | undefined, signal: AbortSignal) => Promise<TrackedListing | undefined>
+type Warm = (tree: Worktree, mode: Mode, previous: string | undefined, signal: AbortSignal, changed?: () => void) => Promise<TrackedListing | undefined>
 type Reads = {
   resolve: Read<"comparison.resolve">
   files: Read<"comparison.files">
@@ -129,6 +130,22 @@ const backoff = (failures: number) => Math.min(60_000, 1000 * 2 ** Math.min(fail
 const identity = (tree: Worktree) => JSON.stringify([tree.provider?.id, tree.repositoryId, tree.nativeWorktreeId,
   tree.worktreeId, tree.root, tree.branch, tree.headRevision, tree.provider?.modes])
 
+// Count settled attempts within a wave. Superseded jobs keep their slot until
+// replaced; cancelled roots leave the denominator, and backoff is idle.
+function wave<T>(stage: ReviewProgress["stage"]) {
+  const pending = new Set<T>()
+  let done = 0
+  return {
+    add(item: T) { pending.add(item) },
+    finish(item: T, cancelled = false) {
+      if (pending.delete(item) && !cancelled) done++
+      if (!pending.size) done = 0
+    },
+    clear() { pending.clear(); done = 0 },
+    progress: () => pending.size ? { stage, done, total: done + pending.size } : undefined,
+  }
+}
+
 // One instance per active review scope. Consumers stage streamed values by
 // generation and retain the last complete snapshot separately on transient errors.
 export function createTracking(options: TrackingOptions) {
@@ -139,6 +156,7 @@ export function createTracking(options: TrackingOptions) {
   const roots = new Map<string, Root>()
   const jobs = new Set<Promise<void>>()
   const loading = new Set<Root>()
+  const indexing = wave<Source>("indexing"), changes = wave<Root>("loading")
   const lifetime = new AbortController()
   let mode: Mode | undefined, sequence = 0, nextProbe = 0, probes = 0
   let cancel: (() => void) | undefined
@@ -163,6 +181,7 @@ export function createTracking(options: TrackingOptions) {
   }
 
   function remove(root: Root) {
+    changes.finish(root, true)
     roots.delete(root.tree.worktreeId)
     root.controller?.abort()
     root.monitor?.close()
@@ -191,6 +210,7 @@ export function createTracking(options: TrackingOptions) {
         // roots without treating a provider outage as a confirmed removal.
         if (!tree && errors.length) {
           root.suspended = true
+          changes.finish(root, true)
           root.controller?.abort()
           root.monitor?.close()
           root.monitor = undefined
@@ -216,6 +236,7 @@ export function createTracking(options: TrackingOptions) {
       }
     } finally {
       source.running = false
+      if (source.due === Infinity) indexing.finish(source)
       source.due = Math.min(source.due, clock.now() + (source.failures ? backoff(source.failures) : inventoryMs))
     }
   }
@@ -248,7 +269,7 @@ export function createTracking(options: TrackingOptions) {
       if (options.warm) {
         // The registry owns pagination, provider probes and its bounded patch
         // cache. Undefined means the previous snapshot is still current.
-        listing = await options.warm(tree, mode, previous, signal)
+        listing = await options.warm(tree, mode, previous, signal, () => { if (valid()) changes.add(root) })
         comparison = listing?.comparison
         unpublished = comparison?.comparisonId
       } else {
@@ -262,6 +283,7 @@ export function createTracking(options: TrackingOptions) {
         return
       }
       if (!comparison) throw new Error("Missing initial comparison")
+      changes.add(root)
       if (root.probe || root.failures) {
         root.generation = ++sequence
         root.probe = false
@@ -304,6 +326,7 @@ export function createTracking(options: TrackingOptions) {
       root.due = clock.now() + backoff(++root.failures)
       fail(error)
     } finally {
+      if (valid()) changes.finish(root)
       if (unpublished) options.release?.(unpublished)
     }
   }
@@ -321,6 +344,7 @@ export function createTracking(options: TrackingOptions) {
     const now = clock.now()
     let next = Infinity, scans = sources.filter(source => source.running).length
     for (const source of sources) {
+      if (source.due <= now) indexing.add(source)
       if (source.running || scans >= 2) continue
       if (source.due > now) { next = Math.min(next, source.due); continue }
       source.running = true
@@ -333,7 +357,8 @@ export function createTracking(options: TrackingOptions) {
       busy.set(root.providerId, (busy.get(root.providerId) ?? 0) + 1)
     }
     for (const [id, root] of roots) {
-      if (loading.size >= limit) break
+      if (!root.suspended && root.due <= now && (!root.probe || root.hinted || root.failures)) changes.add(root)
+      if (loading.size >= limit) continue
       const count = busy.get(root.providerId) ?? 0
       if (root.suspended || root.controller || count >= 2) continue
       const background = root.probe && !root.hinted
@@ -363,6 +388,8 @@ export function createTracking(options: TrackingOptions) {
   function setMode(value: Mode) {
     if (lifetime.signal.aborted || mode === value) return
     mode = value
+    indexing.clear()
+    changes.clear()
     for (const root of roots.values()) remove(root)
     for (const source of sources) source.due = 0
     wake()
@@ -389,6 +416,8 @@ export function createTracking(options: TrackingOptions) {
   }
   async function stop() {
     lifetime.abort()
+    indexing.clear()
+    changes.clear()
     cancel?.()
     for (const root of roots.values()) {
       root.controller?.abort()
@@ -397,5 +426,5 @@ export function createTracking(options: TrackingOptions) {
     roots.clear()
     await Promise.allSettled(jobs)
   }
-  return { start: setMode, setMode, refresh, retire, stop }
+  return { start: setMode, setMode, refresh, retire, stop, progress: () => indexing.progress() ?? changes.progress() }
 }

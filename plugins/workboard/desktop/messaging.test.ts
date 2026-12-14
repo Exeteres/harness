@@ -225,7 +225,7 @@ test("native feed and thread preserve a real PNG, source and status transitions 
   expect(h.board()("Root text")).toBeUndefined()
   expect(h.board()("reply:reply").messages[0]).toMatchObject({ byline: "Reviewer · Demo · today",
     attachments: [{ id: "png", dataUrl: `data:image/png;base64,${base64}` }] })
-  h.board()("History").onPress()
-  expect(h.board()("open · You · Demo · today")).toBeDefined()
-  expect(h.board()("resolved · Reviewer · Demo · today")).toBeDefined()
+  expect(h.board()("History")).toBeUndefined()
+  expect(h.board()("You opened this issue · today")).toBeDefined()
+  expect(h.board()("Reviewer resolved this issue · today")).toBeDefined()
 })

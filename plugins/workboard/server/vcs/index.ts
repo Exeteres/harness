@@ -106,11 +106,11 @@ export function createRegistry(options: RegistryOptions = {}) {
       nativeWorktreeId: tree.nativeWorktreeId!, nativeId: result.comparisonId, token, binding }
   }
 
-  async function warm(tree: Worktree, mode: Mode, previous: string | undefined, signal: AbortSignal): Promise<Listing | undefined> {
+  async function warm(tree: Worktree, mode: Mode, previous: string | undefined, signal: AbortSignal, changed?: () => void): Promise<Listing | undefined> {
     for (let attempt = 0; ; attempt++) {
       const comparisonId = `wb1:${randomUUID()}`
       try {
-        return await readSnapshot(tree, mode, previous, signal, comparisonId)
+        return await readSnapshot(tree, mode, previous, signal, comparisonId, changed)
       } catch (reason) {
         release(comparisonId)
         signal.throwIfAborted()
@@ -118,7 +118,7 @@ export function createRegistry(options: RegistryOptions = {}) {
       }
     }
   }
-  async function readSnapshot(tree: Worktree, mode: Mode, previous: string | undefined, signal: AbortSignal, comparisonId: string) {
+  async function readSnapshot(tree: Worktree, mode: Mode, previous: string | undefined, signal: AbortSignal, comparisonId: string, changed?: () => void) {
     const id = tree.provider!.id
     const input = { repositoryId: tree.repositoryId, worktreeId: tree.nativeWorktreeId!, mode }
     const keys = new Set<string>()
@@ -152,7 +152,7 @@ export function createRegistry(options: RegistryOptions = {}) {
     current()
     if (id === "git") {
       await git.snapshot(input, signal, undefined, undefined, { previous,
-        publish(comparison, files) { register(comparison); listing = { comparison, files } },
+        publish(comparison, files) { register(comparison); changed?.(); listing = { comparison, files } },
         patch(path, context, patch, binary, truncated = false) { save(path, context, { format: "unified", patch, binary, truncated }) },
       })
     } else {
@@ -162,6 +162,7 @@ export function createRegistry(options: RegistryOptions = {}) {
       if (previous || !caps?.comparisonLoad) {
         resolved = await adapter("comparison.resolve", input, signal)
         if (resolved.snapshotId === previous) { register(resolved); return }
+        changed?.()
       }
       if (caps?.comparisonLoad) listing = await loadBatch(adapters.get(id)!, input, signal, register, save)
       else {

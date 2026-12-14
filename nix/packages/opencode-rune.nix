@@ -22,11 +22,11 @@
 }:
 stdenv.mkDerivation (finalAttrs: {
   pname = "opencode-rune";
-  version = "0.0.0-dev-610-thread.6";
+  version = "0.0.0-dev-610-thread.8";
 
   src = fetchurl {
     url = "https://github.com/Exeteres/opencode-rune/releases/download/v${finalAttrs.version}/OpenCode-Rune-${finalAttrs.version}-linux-x64.tar.zst";
-    hash = "sha256-Tjyd6mRyFIR/jdCWJhiPggCjTrI8GXx3JOjktPQbgFw=";
+    hash = "sha256-7S+KYzQTN2QymGkXKjTZrmMBRHSpC0CH6RvSs0RlcUU=";
   };
 
   sourceRoot = ".";

@@ -22,11 +22,11 @@
 }:
 stdenv.mkDerivation (finalAttrs: {
   pname = "opencode-rune";
-  version = "0.0.0-dev-610-thread.1";
+  version = "0.0.0-dev-610-thread.4";
 
   src = fetchurl {
     url = "https://github.com/Exeteres/opencode-rune/releases/download/v${finalAttrs.version}/OpenCode-Rune-${finalAttrs.version}-linux-x64.tar.zst";
-    hash = "sha256-5Bzm8Sc0jFcDGXGJtFfUQG2b+Yu2IVeUh+YhPlAt+vc=";
+    hash = "sha256-FRZ3B2U4RMrpQi4ZVQT/juE1DnC0CfC/6/b/RFERk+4=";
   };
 
   sourceRoot = ".";
@@ -59,7 +59,7 @@ stdenv.mkDerivation (finalAttrs: {
     # Rune scans one --plugin-dir for child directories with plugin.toml.
     mkdir -p "$out/share/opencode-rune/plugins"
     ln -s ${dashboard} "$out/share/opencode-rune/plugins/exetrouter-dashboard"
-    ln -s ${workboard} "$out/share/opencode-rune/plugins/workboard"
+    ${lib.optionalString (workboard != null) ''ln -s ${workboard} "$out/share/opencode-rune/plugins/workboard"''}
     runHook postInstall
   '';
 

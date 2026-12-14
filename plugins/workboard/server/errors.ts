@@ -1,5 +1,7 @@
 export const recovery = {
   comparison_stale: "resolve_again",
+  discard_stale: "prepare_again",
+  discard_denied: "review_file",
   version_conflict: "reload_issue",
   delivery_conflict: "check_delivery",
   request_conflict: "check_request",

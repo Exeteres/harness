@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createRegistry } from "./index.ts"
+import { createStore } from "../store.ts"
 
 const dirs: string[] = []
 afterEach(() => {
@@ -27,6 +28,25 @@ function fixture() {
   git("commit", "-m", "base")
   return { directory, git, write }
 }
+
+test("persisted Git roots remain available after the last session leaves and the registry restarts", async () => {
+  const { directory, write } = fixture()
+  const data = mkdtempSync(join(tmpdir(), "workboard-inventory-"))
+  dirs.push(data)
+  const first = createStore(data)
+  const { worktrees: [original] } = await createRegistry({ migrate: first.migrate })("worktree.list", { directory })
+  first.close()
+  const second = createStore(data)
+  const registry = createRegistry({ gitRoots: second.gitRoots, migrate: second.migrate })
+  const { worktrees: [tree] } = await registry("worktree.list", {})
+  expect(tree).toMatchObject({ worktreeId: original.worktreeId, firstSeenAt: original.firstSeenAt, availability: "available" })
+  write(".env.local", "fixture")
+  write("original", "changed")
+  const comparison = await registry("comparison.resolve", { ...tree, mode: "working" })
+  expect((await registry("comparison.files", comparison)).files.map(f => f.path)).toEqual(["original"])
+  await expect(registry("comparison.diff", { ...comparison, path: ".env.local", context: 3 })).rejects.toMatchObject({ code: "ACCESS_DENIED" })
+  second.close()
+})
 
 test("global discovery deduplicates linked checkouts and distinguishes a reused path", async () => {
   const a = fixture(),
@@ -58,18 +78,19 @@ test("Git and an external worktree retain their own modes and route colliding co
   const script = `
     const {version, id, method, params} = await Bun.stdin.json()
     const replies = {
-      'provider.describe': {id:'sample', name:'Sample', modes:['branch']},
-      'worktree.list': {worktrees:[{worktreeId:'sample:w', repositoryId:'sample:r', root:params.directory}]},
+      'provider.describe': {name:'Sample', versions:[1], capabilities:{comparisonModes:['branch'],
+        contextExpansion:false, untrackedFiles:false, renames:false, immutableSnapshots:false}},
+      'worktree.list': {worktrees:[{id:'sample:w', repositoryId:'sample:r', root:'/sample', name:'Sample', branch:null, availability:'available'}]},
       'comparison.resolve': {comparisonId:process.argv.at(-1), snapshotId:'test', mode:params.mode, baseRevision:null, headRevision:null},
-      'comparison.files': {files:[{path:'remote', status:'modified'}]},
-      'comparison.diff': {patch:params.comparisonId}
+      'comparison.files': {files:[{path:'remote', status:'modified', binary:false}]},
+      'comparison.diff': {format:'unified',patch:params.comparisonId,binary:false,truncated:false}
     }
     console.log(JSON.stringify({version, id, result:replies[method]}))
   `
-  const mixed = createRegistry({ command: [process.execPath, "-e", script, comparisonId] })
+  const mixed = createRegistry({ providers: { sample: { command: [process.execPath, "-e", script, comparisonId] } } })
   const { worktrees } = await mixed("worktree.list", { directory })
   expect(worktrees.map(t => t.provider?.id)).toEqual(["git", "sample"])
-  const remote = worktrees.find(t => t.worktreeId === "sample:w")!
+  const remote = worktrees.find(t => t.nativeWorktreeId === "sample:w")!
   expect(remote.provider?.modes).toEqual(["branch"])
   const a = await mixed("comparison.resolve", { ...local, mode: "working" })
   const b = await mixed("comparison.resolve", { repositoryId: remote.repositoryId, worktreeId: remote.worktreeId, mode: "branch" })

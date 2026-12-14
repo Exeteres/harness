@@ -2,9 +2,10 @@ import { Plugin } from "@opencode/plugin"
 import { readFile } from "node:fs/promises"
 import { rpcId, type Client, type Input, type Method, type Output } from "../shared/rpc.ts"
 import type { Actor } from "../shared/types.ts"
-import { pluginDataDir, providerArgv } from "./config.ts"
+import { autoOpen, autoOpenDirectory, pluginDataDir, registryOptions } from "./config.ts"
 import { Workboard, agentInputs, inputs } from "./rpc.ts"
 import { createStore } from "./store.ts"
+import { observations } from "./observations.ts"
 import { createRegistry, ProviderError } from "./vcs/index.ts"
 import { recovery, WorkboardError, type Failure } from "./errors.ts"
 
@@ -13,22 +14,21 @@ const descriptions = {
   get: "Read an issue and all replies by issueId.",
   create: "Open an issue with a root message. For review include worktreeId and optionally a snapshot anchor. Use a unique requestId, repeated only on retry.",
   reply: "Append a flat reply without changing status. Use a unique requestId, repeated only on retry.",
-  setStatus: "Explicitly resolve or reopen an issue at its expectedVersion. Use a unique requestId, repeated only on retry.",
-  changes: "Read changes after a global seq, using next while hasMore.",
-  describe: "Describe the active review provider and supported comparison modes.",
+  resolve: "Resolve an issue at its expectedVersion. Use a unique requestId, repeated only on retry.",
+  reopen: "Reopen a resolved issue at its expectedVersion. Use a unique requestId, repeated only on retry.",
+  changes: "Resolve a worktree comparison and list its changed files. Use comparison.comparisonId for diff.",
   worktrees: "Discover worktrees from a repository directory and known projects.",
-  resolve: "Resolve a worktree and comparison mode to a snapshot for review.",
-  files: "List changed files in a resolved comparison.",
   diff: "Read a file patch with the requested context lines from a resolved comparison.",
-} satisfies Partial<Record<Method, string>>
+}
 
 export default Plugin.define({
   id: rpcId,
   async setup(ctx) {
     const guidance = await readFile(new URL("./guidance.md", import.meta.url), "utf8")
     const lifetime = new AbortController()
+    const store = createStore(pluginDataDir())
     const roots = async () => {
-      const directories = new Set<string>([ctx.location.project.canonical])
+      const directories = new Set<string>([ctx.location.directory, ctx.location.project.canonical])
       let cursor: string | undefined
       do {
         const page = await ctx.session.list(cursor ? { cursor } : { limit: 100 }, { signal: lifetime.signal })
@@ -37,8 +37,8 @@ export default Plugin.define({
       } while (cursor)
       return [...directories]
     }
-    const provider = createRegistry({ command: providerArgv, roots })
-    const store = createStore(pluginDataDir())
+    const provider = createRegistry({ ...registryOptions, roots, gitRoots: store.gitRoots, migrate: store.migrate,
+      comparisonOwners: store.comparisonOwners })
     const registrations: { dispose(): Promise<void> }[] = []
     let timer: ReturnType<typeof setInterval> | undefined
     async function cleanup() {
@@ -52,14 +52,16 @@ export default Plugin.define({
     }
 
     try {
+      const observeHistory = observations(ctx, store.visits, provider, lifetime.signal, registryOptions.git)
       let after = store.watermark()
       let noticeSeq = store.latestNotice()
       function client(actor: Actor, signal: AbortSignal): Client {
         return {
-          storageInfo: async () => store.storageInfo(),
+          storageInfo: async () => ({ ...store.storageInfo(), ...(autoOpen && { autoOpen }), ...(autoOpenDirectory && { autoOpenDirectory }) }),
           links: async input => store.links(input),
-          link: async input => store.link(input),
-          unlink: async input => store.unlink(input),
+          observeHistory,
+          uploadAttachment: async input => store.uploadAttachment(input),
+          readAttachment: async input => store.readAttachment(input),
           claimDelivery: async input => store.claimDelivery(input),
           finishDelivery: async input => store.finishDelivery(input),
           reconcileDelivery: async input => store.reconcileDelivery(input),
@@ -70,10 +72,18 @@ export default Plugin.define({
           reply: async input => store.reply(input, actor),
           setStatus: async input => store.setStatus(input, actor),
           describe: input => provider("provider.describe", input, signal),
-          worktrees: input => provider("worktree.list", input, signal),
+          providers: async () => ({ providerIds: [...new Set([...provider.providerIds, ...store.savedProviders()])] }),
+          worktrees: async input => {
+            const result = await provider("worktree.list", input, signal)
+            await observeHistory.recover(result.worktrees)
+            return result
+          },
           resolve: input => provider("comparison.resolve", input, signal),
           files: input => provider("comparison.files", input, signal),
           diff: input => provider("comparison.diff", input, signal),
+          inspect: input => provider("file.inspect", input, signal),
+          prepareDiscard: input => provider("file.prepareDiscard", input, signal),
+          discard: input => provider("file.discard", input, signal),
         }
       }
 
@@ -82,11 +92,11 @@ export default Plugin.define({
         combined.throwIfAborted()
         const call: (input: Input<K>) => Promise<Output<K>> = client(actor, combined)[name]
         const result = await call(input as Input<K>)
-        if (["create", "reply", "setStatus", "link", "unlink", "claimDelivery", "finishDelivery", "reconcileDelivery"].includes(name)) void notify()
+        if (["create", "reply", "setStatus", "worktrees", "observeHistory", "claimDelivery", "finishDelivery", "reconcileDelivery"].includes(name)) void notify()
         return result
       }
 
-      type Context = { signal: AbortSignal; error(type: Failure, message: string, data: { recovery: string }): unknown }
+      type Context = { signal: AbortSignal; error(type: Failure, message: string, data: { recovery: string; providerId?: string; code?: string; retryable?: boolean }): unknown }
       const handler = (name: Method) => async (input: unknown, context: Context) => {
         try {
           return await invoke(name, input, { kind: "user" }, context.signal)
@@ -95,8 +105,11 @@ export default Plugin.define({
             throw context.error(error.type, error.message, { recovery: recovery[error.type] })
           }
           if (error instanceof ProviderError) {
-            const type = error.code === "COMPARISON_STALE" ? "comparison_stale" : "provider_error"
-            throw context.error(type, error.message, { recovery: recovery[type] })
+            const type = error.code === "COMPARISON_STALE" ? "comparison_stale" :
+              error.code === "DISCARD_STALE" ? "discard_stale" :
+              ["ACCESS_DENIED", "NOT_DISCARDABLE", "CONFIRMATION_REQUIRED"].includes(error.code) ? "discard_denied" : "provider_error"
+            throw context.error(type, error.message, { recovery: recovery[type], code: error.code, retryable: error.retryable,
+              ...(error.providerId && { providerId: error.providerId }) })
           }
           throw error
         }
@@ -145,11 +158,25 @@ export default Plugin.define({
         for (const name of Object.keys(descriptions) as (keyof typeof descriptions)[]) {
           editor.add({
             name, description: descriptions[name], options: { namespace: rpcId, codemode: true },
-            input: name === "create" || name === "reply" ? agentInputs[name] : inputs[name],
+            input: name === "create" || name === "reply" ? agentInputs[name] :
+              name === "resolve" || name === "reopen" ? agentInputs.transition : name === "changes" ? inputs.resolve : inputs[name],
             execute: async (input, context) => {
+              const profile = ["create", "reply", "resolve", "reopen"].includes(name) && ctx.agent &&
+                "get" in ctx.agent && typeof ctx.agent.get === "function"
+                ? await ctx.agent.get({ agentID: context.agent }, { signal: context.signal }).catch(() => undefined) : undefined
               const actor: Actor = {
                 kind: "agent", sessionId: context.sessionID, agent: context.agent,
+                agentId: context.agent, ...(typeof profile?.data?.name === "string" && { name: profile.data.name }),
                 messageId: context.messageID, toolCallId: context.id,
+              }
+              if (name === "changes") {
+                const comparison = await invoke("resolve", input, actor, context.signal)
+                const { files } = await invoke("files", { comparisonId: comparison.comparisonId }, actor, context.signal)
+                return { content: JSON.stringify({ comparison, files }) }
+              }
+              if (name === "resolve" || name === "reopen") {
+                const status = name === "resolve" ? "resolved" : "open"
+                return { content: JSON.stringify(await invoke("setStatus", { ...input as Omit<Input<"setStatus">, "status">, status }, actor, context.signal)) }
               }
               return { content: JSON.stringify(await invoke(name, input, actor, context.signal)) }
             },

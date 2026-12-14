@@ -2,6 +2,8 @@ export class ProviderError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    readonly retryable = code === "TIMEOUT" || code === "TRANSPORT_ERROR",
+    readonly providerId?: string,
   ) {
     super(message)
   }

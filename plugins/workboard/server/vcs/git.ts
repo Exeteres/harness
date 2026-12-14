@@ -3,8 +3,9 @@ import { copyFile, mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { modes, type ChangedFile, type ComparisonInput, type Worktree } from "../../shared/provider.ts"
-import type { Registry, RegistryOptions } from "./index.ts"
+import type { Registry, GitOptions } from "./index.ts"
 import { ProviderError, run } from "./process.ts"
+import { reviewPath } from "./paths.ts"
 
 const hash = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex")
 const stale = () => new ProviderError("COMPARISON_STALE", "Resolve this comparison again")
@@ -22,7 +23,21 @@ const statuses: Record<string, ChangedFile["status"]> = {
 // to this registration and is recreated when Git reuses a worktree name.
 async function identity(directory: string) {
   const { dev, ino, birthtimeNs } = await stat(directory, { bigint: true })
-  return hash(String(dev), String(ino), String(birthtimeNs))
+  return { id: hash(String(dev), String(ino), String(birthtimeNs)), created: Number(birthtimeNs / 1_000_000n) }
+}
+
+export const gitCommand = ["git"]
+
+// Resolve only the checkout containing the session, never its siblings.
+export async function gitRegistration(directory: string, signal?: AbortSignal, git = gitCommand) {
+  const { stdout, status } = await run([...git, "-C", directory, "rev-parse", "--path-format=absolute",
+    "--git-common-dir", "--absolute-git-dir", "--show-toplevel"], { signal, accept: [128], env: { GIT_OPTIONAL_LOCKS: "0" } })
+  if (status) return
+  const [common, admin, root, ...extra] = stdout.replace(/\n$/, "").split("\n")
+  if (!common || !admin || !root || extra.length) throw stale()
+  const [repository, checkout] = await Promise.all([identity(common), identity(admin)])
+  const repositoryId = `git:${repository.id}`
+  return { repositoryId, worktreeId: `${repositoryId}:${checkout.id}`, common, root, created: checkout.created }
 }
 
 function parseFiles(names: string, stats: string, untracked: Set<string>) {
@@ -49,14 +64,14 @@ function parseFiles(names: string, stats: string, untracked: Set<string>) {
   return files
 }
 
-export function gitProvider(options: RegistryOptions): Registry {
+export function gitProvider(options: GitOptions): Registry {
   const trees = new Map<string, Worktree>()
   const comparisons = new Map<string, ComparisonInput>()
 
   function client(directory: string, signal?: AbortSignal, env?: Record<string, string>) {
     return async (args: string[], accept?: number[]) => {
       const { stdout, status } = await run(
-        [...(options.git ?? ["git"]), "--literal-pathspecs", "-C", directory, ...args],
+        [...(options.git ?? gitCommand), "--literal-pathspecs", "-C", directory, ...args],
         {
           ...options,
           signal,
@@ -69,18 +84,19 @@ export function gitProvider(options: RegistryOptions): Registry {
   }
 
   async function inspect(root: string, signal?: AbortSignal) {
-    const git = client(root, signal)
-    const common = await git(["rev-parse", "--path-format=absolute", "--git-common-dir"], [128])
-    if (!common) return
-    const repositoryId = `git:${await identity(common)}`
-    const admin = await git(["rev-parse", "--absolute-git-dir"])
-    const worktreeId = `${repositoryId}:${await identity(admin)}`
-    return { repositoryId, worktreeId, common }
+    return gitRegistration(root, signal, options.git)
   }
 
   async function list(directory: string, signal?: AbortSignal) {
     const git = client(directory, signal)
-    const records = await git(["worktree", "list", "--porcelain", "-z"], [128])
+    let records: string
+    try {
+      records = await git(["worktree", "list", "--porcelain", "-z"], [128])
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (!(error instanceof ProviderError) || !error.retryable) throw error
+      records = await git(["worktree", "list", "--porcelain", "-z"], [128])
+    }
     const worktrees = []
     for (const record of records.split("\0\0")) {
       if (!record) continue
@@ -164,8 +180,14 @@ export function gitProvider(options: RegistryOptions): Registry {
         if (mode === "unstaged") baseRevision = from = await isolated(["write-tree"])
         if (mode !== "staged") {
           const paths = await isolated(["ls-files", "-z", "--others", "--exclude-standard"])
-          for (const path of paths.split("\0")) if (path) untracked.add(path)
-          await isolated(["add", "-A", "--", "."])
+          for (const path of paths.split("\0")) if (reviewPath(path)) untracked.add(path)
+          const tracked = await isolated(["ls-files", "-z", "--modified", "--deleted", "--deduplicate"])
+          const selected = [...new Set([...tracked.split("\0").filter(reviewPath), ...untracked])]
+          if (selected.length) {
+            const file = join(temp, "paths")
+            await Bun.write(file, selected.join("\0") + "\0")
+            await isolated(["add", "-A", `--pathspec-from-file=${file}`, "--pathspec-file-nul"])
+          }
         }
         to = await isolated(["write-tree"])
       }
@@ -180,7 +202,7 @@ export function gitProvider(options: RegistryOptions): Registry {
       const args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", from, to]
       const names = await isolated([...args, "--name-status", "-z", "--"])
       const stats = await isolated([...args, "--numstat", "-z", "--"])
-      const files = parseFiles(names, stats, untracked)
+      const files = parseFiles(names, stats, untracked).filter(file => reviewPath(file.path) && (!file.oldPath || reviewPath(file.oldPath)))
       if (!diff) return { files }
       const file = files.find((item) => item.path === diff.path)
       if (!file || !Number.isSafeInteger(diff.context) || diff.context < 0 || diff.context > 1_000_000) {
@@ -208,6 +230,7 @@ export function gitProvider(options: RegistryOptions): Registry {
             untrackedFiles: true,
             renames: true,
             immutableSnapshots: false,
+            fileActions: true,
           },
         }
       case "worktree.list":

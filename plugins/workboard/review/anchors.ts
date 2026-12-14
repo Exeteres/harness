@@ -62,8 +62,7 @@ export function locateAnchor(anchor: Anchor, target: Target, rows: readonly Diff
   if (!anchor.excerpt || parts.length !== (anchor.segments?.length ?? endLine - startLine + 1) || parts.length > 500 ||
       (startColumn === undefined) !== (endColumn === undefined)) return detached
   const exact = anchor.snapshotId === target.snapshotId
-  let candidate: Position[] | undefined, contextual: Position[] | undefined
-  let matches = 0, contexts = 0
+  let candidate: Position[] | undefined
   // segments describe contiguous displayed rows; older line ranges describe one side
   const indices: number[] = []
   for (const [index, row] of rows.entries()) {
@@ -86,16 +85,14 @@ export function locateAnchor(anchor: Anchor, target: Target, rows: readonly Diff
       positions.push({ row: at, start, end })
     }
     if (positions.length !== parts.length) continue
+    // Exact source coordinates survive changes to the displayed context window.
+    // Across snapshots even a unique line can be unrelated to the original.
+    if (!exact && ((anchor.before !== undefined && anchor.before !== neighbor(rows[first - 1])) ||
+        (anchor.after !== undefined && anchor.after !== neighbor(rows[index + 1])))) continue
+    if (candidate) return detached
     candidate = positions
-    matches++
-    if ((anchor.before === undefined || anchor.before === neighbor(rows[first - 1])) &&
-        (anchor.after === undefined || anchor.after === neighbor(rows[index + 1]))) {
-      contextual = positions
-      contexts++
-    }
   }
-  const positions = matches === 1 ? candidate : contexts === 1 ? contextual : undefined
-  return positions ? { stale: false, positions } : detached
+  return candidate ? { stale: false, positions: candidate } : detached
 }
 
 export function anchorLabel(anchor: Anchor) {

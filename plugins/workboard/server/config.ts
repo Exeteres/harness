@@ -1,9 +1,17 @@
 import { mkdirSync } from "node:fs"
 import { isAbsolute, join } from "node:path"
-import argv from "./provider-argv.json"
+import review from "./review.json"
+import type { RegistryOptions } from "./vcs/index.ts"
 
 // Supplied by the installed package, never by a project or an RPC caller.
-export const providerArgv: string[] = argv
+export const autoOpen = review.autoOpen
+export const autoOpenDirectory: string | null = review.autoOpenDirectory
+export const registryOptions: RegistryOptions = {
+  git: review.git.enable ? [review.git.executable] : false,
+  repositories: review.git.repositories,
+  base: review.git.base ?? undefined,
+  providers: review.providers,
+}
 
 // Match Rune's Linux AppDirs and App.PluginDataDir() for the dev release.
 // A relative root would depend on the launching process's working directory.

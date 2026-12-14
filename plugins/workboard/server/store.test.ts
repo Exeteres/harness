@@ -4,11 +4,58 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createStore } from "./store.ts"
 import { openDatabase } from "./database.ts"
+import { treeKey } from "./vcs/index.ts"
 import type { Actor, Anchor } from "../shared/types.ts"
 
 const directory = () => mkdtempSync(join(tmpdir(), "workboard-"))
 const user: Actor = { kind: "user" }
 const agent: Actor = { kind: "agent", sessionId: "ses_1", agent: "reviewer", messageId: "msg_1", toolCallId: "call_1" }
+
+test("scoped migration preserves original captures, message order, retry identity and status history", async () => {
+  const dir = directory()
+  const store = createStore(dir)
+  const tree = { provider: { id: "example", name: "Display", modes: [] }, repositoryId: "r", nativeWorktreeId: "w",
+    worktreeId: treeKey("example", "r", "w"), root: "/old" }
+  const anchor: Anchor = { providerId: "example", repositoryId: "r", worktreeId: "w", mode: "working", snapshotId: "provider-token",
+    segments: [{ side: "new", line: 1, startColumn: 0, endColumn: 4, text: "line" }],
+    baseRevision: null, headRevision: null, path: "test", side: "new", startLine: 1, endLine: 1, excerpt: "line", before: "before" }
+  const input = { worktreeId: "w", requestId: "old", body: "review", anchor }
+  store.migrate([{ ...tree, worktreeId: "w" }], true)
+  const issue = store.create(input, user)
+  const file = await store.uploadAttachment({ requestId: "file", name: "file.txt", mime: "text/plain", size: 2, base64: "aGk=" })
+  const parts = [{ type: "text" as const, text: "a" }, { type: "file" as const, attachmentId: file.id },
+    { type: "reference" as const, issueId: issue.id }, { type: "text" as const, text: "b" }]
+  store.reply({ issueId: issue.id, requestId: "reply", body: "ab", parts, attachmentIds: [file.id],
+    source: { server: "local", sessionId: "source", messageId: "msg" } }, user)
+  store.setStatus({ issueId: issue.id, requestId: "done", status: "resolved", expectedVersion: 2 }, agent)
+  store.visits.record("source", "start", 20, { ...tree, providerId: "example", worktreeId: "w" })
+  store.observeSession("w", { server: "local", sessionId: "unknown" }, 10)
+  const legacy = openDatabase(dir)
+  legacy.run("DELETE FROM worktrees")
+  legacy.close()
+  const reader = createStore(dir)
+  const before = reader.list({}).seq
+  store.migrate([tree], false, "example")
+  store.migrate([tree], true)
+  expect(reader.changes({ after: before }).changes).toEqual([{ issueId: issue.id, version: 3, seq: before + 1, worktreeId: tree.worktreeId }])
+  expect(reader.list({ query: "review" }).issues[0].worktreeId).toBe(tree.worktreeId)
+  expect(reader.links({ worktreeId: "w" }).sessions).toEqual([{ server: "local", sessionId: "unknown" }])
+  expect(reader.create({ body: "next", requestId: "next" }, user).number).toBe(before + 2)
+  reader.close()
+  store.close()
+  const reopened = createStore(dir)
+  const saved = reopened.get({ issueId: issue.id })
+  expect(saved).toMatchObject({ number: issue.number, origin: "review", worktreeId: tree.worktreeId,
+    anchor: { ...anchor, worktreeId: tree.worktreeId }, snapshot: { capturedContext: anchor } })
+  expect(saved.snapshot?.contentHash).toMatch(/^[a-f0-9]{64}$/)
+  expect(saved.snapshot?.fingerprint).toEqual(issue.snapshot!.fingerprint)
+  expect(saved.replies[0]).toMatchObject({ parts, source: { server: "local", sessionId: "source", messageId: "msg" } })
+  expect(saved.statusHistory.map(s => s.status)).toEqual(["open", "resolved"])
+  expect(saved.statusHistory[1]).toMatchObject({ author: agent, createdAt: saved.resolvedAt })
+  expect(reopened.create(input, user).id).toBe(issue.id)
+  expect(reopened.links(tree).sessions).toEqual([{ server: "local", sessionId: "source" }])
+  reopened.close()
+})
 
 test("ordered cross-side UTF-16 excerpts survive reopening with no checkout", () => {
   const dir = directory()
@@ -24,6 +71,9 @@ test("ordered cross-side UTF-16 excerpts survive reopening with no checkout", ()
     ],
   }
   const input = { worktreeId: "gone", requestId: "review", body: "check", anchor }
+  expect(() => store.create(input, user)).toThrow("Unknown worktree")
+  store.migrate([{ worktreeId: "gone", nativeWorktreeId: "gone", repositoryId: "repo", root: "/gone",
+    provider: { id: "git", name: "Git", modes: [] }, availability: "missing" }], true)
   expect(() => store.create({ ...input, worktreeId: "other" }, user)).toThrow("worktree")
   const broken = structuredClone(input)
   broken.anchor.segments![0].startColumn = 2

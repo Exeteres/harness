@@ -9,6 +9,3 @@ name = "drafts"
 
 [[stores]]
 name = "preferences"
-
-[[stores]]
-name = "unlinked"

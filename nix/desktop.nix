@@ -24,6 +24,7 @@ in {
   config = lib.mkIf (cfg.enable && cfg.desktop.enable) {
     home.packages = [
       (desktop.override ({opencode = config.programs.opencode.package;}
+        // lib.optionalAttrs (!cfg.workboard.enable) {workboard = null;}
         // lib.optionalAttrs ((exr.enable or false) && connection ? exrBinary && connection ? exrConfig) {
           inherit dashboardClient;
         }))

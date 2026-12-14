@@ -8,6 +8,7 @@ pkgs.runCommand "opencode-workboard-rune-plugin" {
   cp -r ${./shared} workboard/shared
   cd workboard/desktop
   cp plugin.toml "$out/"
+  cp -r icons "$out/"
   for entry in init app; do
     if test -f "$entry.ts"; then
       esbuild "$entry.ts" --bundle --platform=neutral --format=cjs --target=es2020 \

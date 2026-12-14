@@ -474,18 +474,20 @@ export function setup(ctx: WindowContext) {
       if (issues.length > visibleIssues) cards.push(button("Show more issues", () => { visibleIssues += feedBatch; redraw() }))
       rows.push(ui.col({ key: `feed:${status}:${client.search.query}`, grow: 1, minH: 0, scrollY: true, gap: 8 }, cards))
     } else rows.push(ui.col({ grow: 1, align: "center", justify: "center", gap: 6 }, [
-      ui.icon("comment", { size: 22, color: "icon-weak" }),
+      ui.icon("board", { size: 22, color: "icon-weak" }),
       note(!client.feed.ready ? (client.feed.error ? "Issues unavailable" : "Loading issues…") : client.search.query ? "No matching issues" : status === "all" ? "No issues yet" : `No ${status} issues`),
     ]))
     return ui.col({ grow: 1, gap: 8 }, rows)
   }
 
   function register(panel: Panel, title: string) {
-    ctx.AddMenuItem?.({ menu: "session.panel", id: panel, title, icon: panel === "review" ? "file-tree" : "comment",
+    const identity = { id: panel, title, icon: panel, description: `Workboard ${title}` }
+    ctx.AddMenuItem?.({ menu: "session.panel", ...identity,
       run: sessionId => layout.OpenPanel(panel, sessionId ? { sessionId } : undefined) })
     ctx.AddCommand({ id: panel, title: `Workboard: ${title}`, run: () => layout.OpenPanel(panel) })
     ctx.AddPanel({
-      id: panel, title, description: `Workboard ${title}`, wide: panel === "review",
+      // The session menu item already supplies the launcher in both tab pickers.
+      ...identity, closed: { icon: panel }, launcher: false, wide: panel === "review",
       onFocus: props => {
         client.refresh()
         if (selected[panel]) run(`load:${selected[panel]}`, () => client.load(selected[panel]))

@@ -22,6 +22,9 @@ in
     tar -xzf ${client} --strip-components=1 -C "$out/node_modules/@opencode/client"
     cp -r --no-preserve=mode ${./server} "$out/server"
     cp -r ${./shared} "$out/shared"
+    mkdir "$out/review"
+    cp ${./review/context.ts} "$out/review/context.ts"
+    cp ${./review/diff.ts} "$out/review/diff.ts"
     find "$out/server" -name '*.test.ts' -delete
     cp ${pkgs.writeText "review.json" (builtins.toJSON review)} "$out/server/review.json"
     test -s "$out/server/index.ts"

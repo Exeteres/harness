@@ -1,5 +1,6 @@
 import type { Input, Method, Output, rpcId } from "../shared/rpc.ts"
 import type { Issue, IssueSummary } from "../shared/types.ts"
+import type { Mode } from "../shared/provider.ts"
 
 const id: typeof rpcId = "workboard"
 const local = { server: "local" }
@@ -22,7 +23,7 @@ export function conflict(error: unknown, category: "comparison" | "version" | "d
 export function connect(ctx: WindowContext, redraw: () => void) {
   const server = ctx.GetService("Server")
   const directory = ctx.GetService("App").PluginDataDir()
-  const feed = { issues: [] as IssueSummary[], loading: false, error: "", ready: false, autoOpen: false, autoOpenDirectory: "" }
+  const feed = { issues: [] as IssueSummary[], loading: false, error: "", ready: false, tracking: false, autoOpen: false, autoOpenDirectory: "" }
   const search = { query: "", results: [] as IssueSummary[], loading: false, error: "" }
   const threads = new Map<string, Issue>()
   const visible = new Map<string, string>()
@@ -52,6 +53,7 @@ export function connect(ctx: WindowContext, redraw: () => void) {
       throw new Error(`Workboard storage mismatch. Desktop: ${directory}; local server: ${info.pluginDataDir}. Configure both to use the same directory.`)
     }
     feed.autoOpen = info.autoOpen === true
+    feed.tracking = info.tracking === true
     feed.autoOpenDirectory = info.autoOpenDirectory ?? ""
     feed.ready = true
   }
@@ -61,6 +63,51 @@ export function connect(ctx: WindowContext, redraw: () => void) {
     if (["create", "reply", "setStatus", "claimDelivery", "finishDelivery", "reconcileDelivery", "prepareDiscard", "discard", "uploadAttachment", "observeHistory"].includes(method)) await verify()
     return rpc(method, input)
   }
+
+  const reviewChanged = ctx.CreateSignal<[Mode, Output<"track">]>()
+  let clientId: string | undefined, mode: Mode | undefined, after: string | undefined
+  let generation = 0, reading = false, queued = false, force = false
+  let heartbeat: TaskHandle | undefined
+  function track(next: Mode, refresh = false) {
+    if (!feed.tracking) return
+    clientId ??= ctx.GetService("System").RandomId()
+    if (mode !== next || refresh) {
+      generation++
+      mode = next
+      after = undefined
+    }
+    force ||= refresh
+    if (reading) { queued = true; return }
+    if (!feed.ready) return
+    if (heartbeat) task.cancel(heartbeat)
+    reading = true
+    task.spawn(async () => {
+      try {
+        do {
+          queued = false
+          const epoch = generation, requested = mode!, refresh = force
+          force = false
+          const page = await call("track", { clientId: clientId!, mode: requested, after, refresh })
+          if (epoch !== generation || !feed.ready) continue
+          reviewChanged.Fire(requested, page)
+          if (epoch === generation) after = page.next
+          queued ||= page.more
+        } while (queued && feed.ready)
+      } catch {
+        // Keep the last good view. Rebuild the cursor after reconnect or a missed page.
+        after = undefined
+      } finally {
+        reading = false
+        heartbeat = task.delay(queued ? 0.1 : 20, () => track(mode!))
+      }
+    })
+  }
+  reconnected.Connect(() => {
+    generation++
+    after = undefined
+    if (mode) track(mode)
+  })
+  server.OnEvent(`rpc.${id}.reviewChanged`, local).Connect(() => { if (mode) track(mode) })
 
   function remember(issue: Issue) {
     const previous = threads.get(issue.id)
@@ -192,5 +239,5 @@ export function connect(ctx: WindowContext, redraw: () => void) {
   // Connected follows the active server. Only a local RPC determines readiness.
   server.Connected.Connect(checkLocal)
   ctx.GetService("Servers").Changed.Connect(checkLocal)
-  return { feed, threads, visible, call, load, remember, refresh, sync, search, find, reconnected, online }
+  return { feed, threads, visible, call, load, remember, refresh, sync, search, find, reconnected, online, track, reviewChanged }
 }

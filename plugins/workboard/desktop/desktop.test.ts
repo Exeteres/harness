@@ -20,7 +20,7 @@ function signal() {
 
 function host() {
   const jobs: Function[] = []
-  const changed = signal(), connected = signal()
+  const changed = signal(), connected = signal(), reviewChanged = signal()
   const routed = signal(), linksChanged = signal()
   const lifecycle = signal()
   const current = { id: "s", serverId: "local", title: "Local", directory: "/project" }
@@ -58,6 +58,7 @@ function host() {
       OnEvent(name: string, options: any) {
         if (name.startsWith("session.")) { expect(options.server).toBe("*"); return lifecycle }
         if (name === "rpc.workboard.deliveryChanged") return signal()
+        if (name === "rpc.workboard.reviewChanged") return reviewChanged
         if (name === "rpc.workboard.linksChanged") return linksChanged
         expect([name, options]).toEqual(["rpc.workboard.changed", { server: "local" }])
         return changed
@@ -71,7 +72,7 @@ function host() {
         return output ? { ok: true, json: { output: structuredClone(output) } } : { ok: false, error: "Unavailable" }
       },
     },
-    Layout: { OpenPanel() {}, Focus() {} }, System: { RandomId: () => String(++next), Now: () => 100 }, I18n: { Date: () => "date" },
+    Layout: { OpenPanel() {}, Focus() {}, ScrollGet: () => null, ScrollSet() {} }, System: { RandomId: () => String(++next), Now: () => 100 }, I18n: { Date: () => "date" },
     Store: { Value(name: string, initial: any) {
       values[name] ??= initial
       return { Get: () => values[name], Set: (v: any) => { values[name] = v }, Changed: signal() }
@@ -110,7 +111,7 @@ function host() {
       await jobs.shift()!()
     }
   }
-  return { ctx, calls, handlers, values, changed, connected, render, flush, routed, linksChanged, lifecycle, panels }
+  return { ctx, calls, handlers, values, changed, connected, reviewChanged, render, flush, routed, linksChanged, lifecycle, panels }
 }
 
 test("storage mismatch blocks all data access", async () => {
@@ -138,6 +139,37 @@ test("global pagination, event refresh, missed replies on reconnect, search", as
   client.find("update")
   await h.flush()
   expect(client.search.results.map(i => i.id)).toEqual(["i1"])
+})
+
+test("tracking follows pages, coalesces events and rejects old mode replies before reconnect", async () => {
+  const h = host()
+  const timers: Function[] = []
+  Object.assign(task, { delay: (_: number, fn: Function) => timers.push(fn) })
+  h.handlers.storageInfo = () => ({ pluginDataDir: directory, tracking: true })
+  const client = connect(h.ctx, () => {})
+  const received: string[] = []
+  client.reviewChanged.Connect((mode, page) => received.push(`${mode}:${page.next}`))
+  await client.sync()
+  let serial = 0
+  h.handlers.track = () => {
+    if (++serial === 1) client.track("working")
+    return { rows: [], errors: [], next: String(serial), more: serial === 2, complete: true, reset: serial === 2 }
+  }
+  client.track("all")
+  await h.flush()
+  expect(received).toEqual(["working:2", "working:3"])
+  h.reviewChanged.Fire({ revision: "1000" })
+  await h.flush()
+  h.connected.Fire(true)
+  await h.flush()
+  client.track("working", true)
+  await h.flush()
+  await timers.at(-1)!()
+  await h.flush()
+  const reads = h.calls.filter(c => c.method === "track").map(c => c.input)
+  expect(new Set(reads.map(r => r.clientId)).size).toBe(1)
+  expect(reads.map(r => r.after)).toEqual([undefined, undefined, "2", "3", undefined, undefined, "6"])
+  expect(reads.filter(r => r.refresh)).toHaveLength(1)
 })
 
 test("composer stays editable during startup and posts to the board without a session", async () => {
@@ -172,14 +204,19 @@ test("native threads keep independent drafts and reuse request IDs until accepte
   top.SetText("top draft")
   board()("Reply").onPress()
   await h.flush()
-  expect(board()("threadComposer").editor).toBe(top)
-  const first = board()("threadComposer", 1)
+  expect(board()("composer:new").editor).toBe(top)
+  const first = board()("composer:i0")
   first.editor.SetText("draft")
-  expect(board()("threadComposer", 1).renderedText).toBe("draft")
-  board()("Feed").onPress()
+  expect(board()("composer:i0").renderedText).toBe("draft")
+  expect(board()("issue:i1").messages[0].text).toBe("Second")
+  expect(board()("field")).toBeDefined()
+  expect(first.selector.options[0]).toEqual({ id: "board", label: "Workboard only" })
+  expect(first.selector.value).toBe(JSON.stringify(["local", "s"]))
+  board()("Collapse").onPress()
+  expect(board()("threadComposer", 1)).toBeUndefined()
   board()("Reply", 1).onPress()
   await h.flush()
-  const other = board()("threadComposer", 1)
+  const other = board()("composer:i1")
   expect(other.editor.Text()).toBe("")
   other.editor.SetText("other")
   const accept = h.handlers.reply
@@ -188,17 +225,19 @@ test("native threads keep independent drafts and reuse request IDs until accepte
   await h.flush()
   expect(h.values.drafts.i1.body).toBe("other")
   h.handlers.reply = accept
-  board()("threadComposer", 1).onSubmit({ text: "other" })
+  board()("composer:i1").onSubmit({ text: "other" })
   await h.flush()
   expect(h.calls.filter(c => c.method === "reply").map(c => c.input.requestId)).toEqual(["1", "1"])
   expect(other.editor.Text()).toBe("")
   expect(h.values.drafts.i0.body).toBe("draft")
-  expect(h.render("board", 300)("threadComposer").renderedText).toBe("top draft")
-  expect(board()("thread").messages.map((m: any) => m.role)).toEqual(["user", "assistant"])
-  const messages = board()("thread").messages
-  board()("select").onChange({ value: messages[1].id })
-  expect(board()("thread").messages).toEqual(messages)
-  expect(board()("Selected reply 1")).toBeDefined()
+  expect(h.render("board", 300)("composer:new").renderedText).toBe("top draft")
+  expect(board()("issue:i1").messages[0].role).toBe("user")
+  expect(board()("thread", 2)).toMatchObject({ presentation: "content", messages: [{ role: "assistant", text: "other" }] })
+  expect(board()("replies:i1").borderWidth).toBe(1)
+  board()("Collapse").onPress()
+  board()("Reply").onPress()
+  await h.flush()
+  expect(board()("composer:i0").editor.Text()).toBe("draft")
 })
 
 const segments = [{ row: 1, start: 2, end: 5 }, { row: 2, start: 0, end: 1 }]
@@ -253,15 +292,19 @@ test("review lazily loads a selected file, captures mixed sides, and offers attr
   await h.flush()
   expect(review()("Select a file to review")).toBeDefined()
   expect(h.calls.some(c => c.method === "resolve")).toBe(false)
-  review()("frame").onPress()
+  expect(review()("mode:working").instantChanges).toBe(true)
+  expect(review()(JSON.stringify(["w"])).instantChanges).toBe(true)
+  review()(JSON.stringify(["w"])).onPress()
   review()
   await h.flush()
-  review()("frame", 1).onPress()
+  review()(JSON.stringify(["w", "file", "test.ts"])).onPress()
   await h.flush()
   expect(h.calls.find(c => c.method === "resolve").input.worktreeId).toBe("w")
   expect(h.calls.filter(c => c.method === "resolve")).toHaveLength(2)
   expect(review()("select")).toBeUndefined()
   expect(review()("selectableDiff").rows[1].text).toBe("😀old")
+  for (const [key, direction] of [["review-inspector", "col"], ["inspector-header", "row"]])
+    expect(review()(key)).toMatchObject({ direction, instantChanges: true, hoverTransition: "instant", enter: "none", exit: "none", layout: false })
   const key = review()("selectableDiff").key
   for (const end of [2, 3, 4]) {
     review()("selectableDiff").onSelect({ selectionSource: "keyboard", segments: [{ row: 1, start: 0, end }] })
@@ -489,7 +532,7 @@ test("attachment-only roots and replies dispatch exact frozen files, retain fail
   await h.flush()
   const board = () => h.render("board", 320)
   for (const [index, attachment] of [image, text].entries()) {
-    const form = () => board()("threadComposer", index)
+    const form = () => board()(index ? "composer:i0" : "composer:new")
     form().onAttachmentsChange({ attachments: [image, text] })
     form().onAttachmentsChange({ attachments: [attachment] })
     expect(form().attachments).toHaveLength(1)
@@ -505,7 +548,7 @@ test("attachment-only roots and replies dispatch exact frozen files, retain fail
     expect(posts[index]).toEqual(["POST", "/api/session/s/prompt", { id: `msg_${kind}`, text: `frozen ${kind}`,
       files: [{ name: attachment.name, uri: attachment.dataUrl }], delivery: "queue", resume: true }, { server: "local" }])
     await h.flush()
-    expect(board()("thread").messages[index].attachments[0].dataUrl).toBe(attachment.dataUrl)
+    expect(board()(index ? "reply:reply" : "issue:i0").messages[0].attachments[0].dataUrl).toBe(attachment.dataUrl)
   }
   expect(posts).toHaveLength(2)
   expect(h.calls.filter(c => c.method === "uploadAttachment")).toHaveLength(2)
@@ -673,10 +716,10 @@ test("version conflicts reload the thread without resubmitting status or droppin
   await h.flush()
   board()("Reply").onPress()
   await h.flush()
-  board()("threadComposer", 1).editor.SetText("preserve me")
+  board()("composer:i0").editor.SetText("preserve me")
   board()("Resolve").onPress()
   await h.flush()
   expect(h.calls.filter(c => c.method === "setStatus")).toHaveLength(1)
   expect(h.calls.filter(c => c.method === "get")).toHaveLength(2)
-  expect(board()("threadComposer", 1).editor.Text()).toBe("preserve me")
+  expect(board()("composer:i0").editor.Text()).toBe("preserve me")
 })

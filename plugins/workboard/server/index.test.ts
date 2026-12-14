@@ -29,7 +29,8 @@ test("Rune data path, user RPC, agent tools, remote invalidation and unload", as
       expect(rpc.id).toBe("workboard")
       expect(rpc.methods.create.input.additionalProperties).toBe(false)
       handlers = methods
-      return { ...registration, events: { emit: async (name: string, data: { seq: number }) => {
+      return { ...registration, events: { emit: async (name: string, data: { seq: number; revision?: string }) => {
+        if (name === "reviewChanged") { expect(Number(data.revision)).toBeGreaterThan(0); return }
         if (name !== "changed") {
           notices.push(name)
           if (notices.length === 2) remote.resolve()
@@ -53,7 +54,10 @@ test("Rune data path, user RPC, agent tools, remote invalidation and unload", as
   try {
     const cleanup = await plugin.setup(context as any)
     try {
-      expect(await handlers.storageInfo({}, { signal })).toEqual({ pluginDataDir: dir })
+      expect(await handlers.storageInfo({}, { signal })).toEqual({ pluginDataDir: dir, tracking: true })
+      const page = await handlers.track({ clientId: "desktop", mode: "all" }, { signal })
+      expect(page.reset).toBe(true)
+      expect((await handlers.track({ clientId: "desktop", mode: "all", after: page.next }, { signal })).reset).toBe(false)
       expect(existsSync(join(dir, "workboard.sqlite3"))).toBe(true)
       expect(tool.has("claimDelivery")).toBe(false)
       expect(tool.has("reconcileDelivery")).toBe(false)

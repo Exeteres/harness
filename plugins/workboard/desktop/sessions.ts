@@ -164,13 +164,15 @@ export function sessionsFor(ctx: WindowContext, client: Client, redraw: () => vo
     return !pending.has(id) && (errors.has(id) || !!target && unavailable.has(key(target)))
   }
 
-  function picker(id: string | undefined, target: SessionRef | undefined, locked: boolean, select: (target?: SessionRef) => void, boardOnly = false) {
+  function picker(id: string | undefined, target: SessionRef | undefined, locked: boolean, select: (target?: SessionRef) => void, boardOnly = false, boardFirst = false) {
     populate()
     const known = new Map(catalog)
     for (const s of cached()) if (!known.has(key(ref(s)))) known.set(key(ref(s)), s)
     if (target && validTarget(target) && !known.has(key(target))) known.set(key(target), { id: target.sessionId, serverId: target.server, title: target.sessionId, directory: "" })
     const list = choices([...known.values()], id ? history.get(id) || [] : [], unavailable)
-    list.options.push({ id: "board", label: "Workboard only", group: "Delivery" })
+    const local = { id: "board", label: "Workboard only" }
+    if (boardFirst) list.options.unshift(local)
+    else list.options.push({ ...local, group: "Delivery" })
     return {
       selector: { label: "Send to session", value: target ? (validTarget(target) ? key(target) : undefined) : boardOnly || !id ? "board" : undefined,
         placeholder: "Choose destination", disabled: locked, options: list.options },

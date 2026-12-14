@@ -1,11 +1,13 @@
-import type { ProviderMethods } from "./provider.ts"
+import type { ChangedFile, Comparison, Mode, ProviderFailure, ProviderMethods, Worktree } from "./provider.ts"
 import type {
   Attachment, AttachmentUpload, Change, ClaimDelivery, CreateIssue, Delivery, DeliveryClaim, DeliveryKey, FinishDelivery,
   Issue, IssueSummary, Reply, SessionLinks, SetStatus, Status,
 } from "./types.ts"
 
 export const rpcId = "workboard"
+export type ReviewRow = { tree: Worktree; comparison?: Comparison; files?: ChangedFile[]; error?: string; removed?: boolean }
 export type Events = {
+  reviewChanged: { revision: string }
   changed: Change
   linksChanged: { worktreeId: string }
   deliveryChanged: DeliveryKey
@@ -14,7 +16,7 @@ export type Events = {
 // Tuples describe [input, output]. No worktreeId means the global board.
 // List seq is the snapshot watermark. Changes are global and ordered by seq.
 export type Methods = {
-  storageInfo: [Record<string, never>, { pluginDataDir: string; autoOpen?: boolean; autoOpenDirectory?: string }]
+  storageInfo: [Record<string, never>, { pluginDataDir: string; tracking?: boolean; autoOpen?: boolean; autoOpenDirectory?: string }]
   // Read-only session history, ordered by first observation in this worktree.
   links: [{ worktreeId: string }, SessionLinks]
   observeHistory: [{ sessionId: string; messageIds: string[] }, { observed: number; incomplete?: boolean }]
@@ -38,6 +40,8 @@ export type Methods = {
   changes: [{ after: number; limit?: number }, { changes: Change[]; next: number; hasMore: boolean }]
   describe: ProviderMethods["provider.describe"]
   providers: [Record<string, never>, { providerIds: string[] }]
+  track: [{ clientId: string; mode: Mode; after?: string; refresh?: boolean },
+    { rows: ReviewRow[]; next: string; more: boolean; reset: boolean; complete: boolean; errors: ProviderFailure[] }]
   worktrees: ProviderMethods["worktree.list"]
   resolve: ProviderMethods["comparison.resolve"]
   files: ProviderMethods["comparison.files"]

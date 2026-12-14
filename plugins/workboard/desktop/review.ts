@@ -1,5 +1,6 @@
 import type { ChangedFile, Comparison, Mode, ProviderInfo, Worktree } from "../shared/provider.ts"
 import type { ActionTarget, DiscardPlan } from "../shared/actions.ts"
+import type { Output, ReviewRow } from "../shared/rpc.ts"
 import type { DraftFile } from "./attachments.ts"
 import type { Anchor, IssueSummary, SessionRef, Status } from "../shared/types.ts"
 import type { sessionsFor } from "./sessions.ts"
@@ -54,6 +55,8 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   let trees: Worktree[] = [], tree: Worktree | undefined
   let providers: ProviderInfo[] = [], discoveryErrors: string[] = []
   let discovery = 0
+  // The first render precedes feed readiness and the deferred providers call.
+  let enumerating = true
   const discovering = new Set<string>()
   const retries = new Map<string, () => void>()
   let files: ChangedFile[] = [], file: ChangedFile | undefined, comparison: Comparison | undefined
@@ -65,6 +68,10 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   let mode: Mode = prefs.Get().mode || "all"
   const createBrowser = () => reviewTree(ctx, client, redraw, { select, openIssue: controls.open, onAction })
   let browser = createBrowser()
+  const tracked = new Map<string, ReviewRow>()
+  let resetSeen: Set<string> | undefined
+  let staleView = ""
+  let reading: string | undefined
 
   // Explicit navigation must reveal even a previously filtered or folded path.
   // The tree owns its transient query and focus; expansion preferences live in Store.
@@ -112,7 +119,8 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         discardResult = { success: false, message: `${action.path}: ${reason} · Check the refreshed changes before preparing another preview.` }
       } finally {
         // A provider can fail after applying part of a rename. Never reuse that listing.
-        if (tree?.worktreeId === action.worktreeId) {
+        if (client.feed.tracking) client.track(mode, true)
+        else if (tree?.worktreeId === action.worktreeId) {
           refresh(requested, draft, true, action.worktreeId, file?.path, discardResult?.success ? action.path : undefined)
         } else {
           browser.invalidate(action.worktreeId)
@@ -144,12 +152,19 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       modal.Open("discard")
     }
     if (action === "changes") {
+      if (client.feed.tracking) {
+        const row = tracked.get(root.worktreeId)
+        const next = row?.files?.find(f => f.path === path)
+        if (row?.comparison && row.files && next) select(row.tree, row.comparison, row.files, next)
+        return
+      }
       controls.close()
       refresh(undefined, undefined, true, root.worktreeId, path)
     }
   }
 
   function job(work: (current: () => boolean) => Promise<void>, recover = true) {
+    reading = undefined
     const token = ++generation
     const current = () => token === generation
     loading = true
@@ -178,22 +193,57 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     rows = lines(view.diff)
   }
 
-  async function inspect(current: () => boolean) {
-    if (!file || file.binary || !comparison || !tree) return
-    const provider = tree.provider!
-    const query = { comparisonId: comparison.comparisonId, path: file.path }
+  async function inspect(current: () => boolean, root = tree, snapshot = comparison, change = file) {
+    if (!change || !snapshot || !root) return
+    const provider = root.provider!
+    const query = { comparisonId: snapshot.comparisonId, path: change.path }
+    const previous = target
+    const commit = () => {
+      tree = root
+      comparison = snapshot
+      file = change
+      staleView = ""
+    }
+    if (change.binary) {
+      if (previous && (draft || requested)) { staleView = "File became binary."; return }
+      commit()
+      target = undefined
+      return
+    }
     const initial = await client.call("diff", { ...query, context: 3 })
     if (!current()) return
-    if (initial.binary) { file = { ...file, binary: true }; return }
+    if (initial.binary) return inspect(current, root, snapshot, { ...change, binary: true })
     const context = provider.capabilities?.contextExpansion === true && !initial.truncated ? 4 : 3
     const probe = context === 3 ? initial : await client.call("diff", { ...query, context })
     if (!current()) return
+    const nextTarget = { ...snapshot, providerId: provider.id, repositoryId: root.repositoryId, worktreeId: root.worktreeId,
+      path: change.path, oldPath: change.oldPath, status: change.status }
+    const limited = !!(initial.truncated || probe.truncated)
+    const nextWidth = previous && !limited && context === 4 ? Math.max(width, context) : context
+    const wide = nextWidth > context ? await client.call("diff", { ...query, context: nextWidth }) : probe
+    if (!current()) return
+    if (wide.binary || (wide.truncated && !limited)) throw new Error("More context is unavailable for this file.")
+    const patch = limited ? initial.patch : wide.patch
+    // A worktree snapshot may change solely because a sibling file changed.
+    // Keep native selection, expanded rows and original draft identity intact.
+    if (previous && base === initial.patch && expanded === patch && limited === truncated && previous.path === change.path &&
+        previous.oldPath === change.oldPath && previous.status === change.status) {
+      commit()
+      target = nextTarget
+      return
+    }
+    if (previous && (draft || requested)) { staleView = "File changed."; return }
+    const next = contextView(initial.patch, patch, previous ? settings : {})
+    if (next.stale && !limited) throw new Error("File changed while loading context. Refresh the diff and retry.")
+    commit()
     base = initial.patch
-    truncated = !!(initial.truncated || probe.truncated)
-    width = context
-    project(truncated ? base : probe.patch, {})
-    target = { ...comparison, providerId: provider.id, repositoryId: tree.repositoryId, worktreeId: tree.worktreeId,
-      path: file.path, oldPath: file.oldPath, status: file.status }
+    expanded = patch
+    truncated = limited
+    width = nextWidth
+    if (!previous) settings = {}
+    view = next
+    rows = lines(view.diff)
+    target = nextTarget
     if (requested && context === 4 && !truncated && locateAnchor(requested, target, rows).stale) {
       const count = Math.min(contextLimit, Math.max(3, prefs.Get().context || 3))
       if (count <= 3) return
@@ -208,6 +258,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
 
   function select(root: Worktree, snapshot: Comparison, changes: ChangedFile[], next?: ChangedFile) {
     if (!trees.includes(root) || mode !== snapshot.mode || !root.provider?.modes.includes(mode)) return
+    if (client.feed.tracking && tracked.get(root.worktreeId)?.comparison?.comparisonId !== snapshot.comparisonId) return
     controls.close()
     tree = root
     comparison = snapshot
@@ -217,7 +268,133 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     draft = requested = target = undefined
     expanding = ""
     controls.sessions.observe(root.worktreeId)
-    job(inspect)
+    staleView = ""
+    if (client.feed.tracking) { readTracked(root, snapshot, next); redraw() }
+    else job(inspect)
+  }
+
+  // The client owns the cursor, lease and reconnect generation. Only fetch the
+  // selected patch; all listings (including folded roots) arrive on the signal.
+  function readTracked(root: Worktree, snapshot: Comparison, change?: ChangedFile) {
+    const token = ++generation
+    reading = snapshot.comparisonId
+    expanding = error = ""
+    loading = !target
+    task.defer(async () => {
+      const current = () => token === generation
+      if (!current()) return
+      try {
+        await inspect(current, root, snapshot, change)
+      } catch (reason) {
+        if (!current()) return
+        if (target) staleView = String(reason)
+        else error = String(reason)
+      } finally {
+        if (current()) { reading = undefined; loading = false; redraw() }
+      }
+    })
+  }
+
+  function reconcileSelection() {
+    const id = tree?.worktreeId ?? requested?.worktreeId
+    if (!id) return
+    let row = tracked.get(id)
+    if (!row && !tree && requested) {
+      const legacy = requested
+      row = [...tracked.values()].find(({ tree }) => tree.nativeWorktreeId === id &&
+        tree.repositoryId === legacy.repositoryId && tree.provider?.id === legacy.providerId)
+      if (row) requested = { ...legacy, worktreeId: row.tree.worktreeId }
+    }
+    const root = row?.tree
+    const unavailable = !root?.provider || (root.availability && root.availability !== "available") ||
+      root.repositoryId !== (tree?.repositoryId ?? requested?.repositoryId) ||
+      root.provider.id !== (tree?.provider?.id ?? requested?.providerId)
+    // Missing rows are retained across partial resets. An already selected
+    // root absent from the map was explicitly removed, even mid-page.
+    if (!row && !tree && enumerating) return
+    const snapshot = row?.comparison
+    const source = file ?? requested
+    const next = source && (row?.files?.find(f => f.path === source.path) ?? row?.files?.find(f => matchesFile(source, f)))
+    if (row && !unavailable && !row.error && (!snapshot || !row.files) && root?.provider?.modes.includes(mode)) {
+      if (reading || expanding) {
+        generation++
+        reading = undefined
+        expanding = ""
+        loading = !target
+      }
+      return
+    }
+    if (!row || !root || unavailable || !snapshot || !next || !row.files) {
+      generation++
+      reading = undefined
+      expanding = ""
+      loading = false
+      const message = row?.error || (unavailable ? "Original worktree unavailable" : "The file is no longer in this comparison.")
+      if (target) staleView = message
+      else error = message
+      return
+    }
+    if (reading === snapshot.comparisonId) return
+    if (target && comparison?.comparisonId === snapshot.comparisonId && !staleView) return
+    if (!tree) controls.sessions.observe(root.worktreeId)
+    if (!target) {
+      tree = root
+      file = next
+      comparison = snapshot
+      files = row.files
+    }
+    readTracked(root, snapshot, next)
+  }
+
+  function receive(nextMode: Mode, page: Output<"track">) {
+    if (!started || !client.feed.tracking || mode !== nextMode) return
+    const activeId = tree?.worktreeId ?? requested?.worktreeId
+    const previous = activeId && tracked.get(activeId)
+    // A reset may span several pages or an incomplete mount scan. Do not
+    // evict an existing root until the replacement inventory is authoritative.
+    if (page.reset) resetSeen = new Set()
+    let changed = false
+    for (const row of page.rows) {
+      const id = row.tree.worktreeId
+      if (row.comparison && row.comparison.mode !== mode) continue
+      if (row.removed) { changed = tracked.delete(id) || changed; continue }
+      resetSeen?.add(id)
+      const old = tracked.get(id)
+      if (old && old.comparison?.comparisonId === row.comparison?.comparisonId && old.error === row.error &&
+          JSON.stringify(old.tree) === JSON.stringify(row.tree)) continue
+      tracked.set(id, row)
+      changed = true
+    }
+    const pending = !page.complete || page.more
+    if (resetSeen && !pending) {
+      for (const id of tracked.keys()) if (!resetSeen.has(id)) { tracked.delete(id); changed = true }
+      resetSeen = undefined
+    }
+    const errors = page.errors.map(e => `${e.providerId}: ${e.message}`)
+    const retry = page.reset && !!(staleView || error)
+    if (!changed && !retry && pending === enumerating && JSON.stringify(errors) === JSON.stringify(discoveryErrors)) return
+    enumerating = pending
+    discoveryErrors = errors
+    retries.clear()
+    for (const e of page.errors) if (e.retryable) retries.set(e.providerId, () => client.track(mode, true))
+    trees = Array.from(tracked.values(), row => row.tree)
+    providers = trees.flatMap(t => t.provider && (!t.availability || t.availability === "available") ? [t.provider] : [])
+    if (activeId && (retry || !previous || previous !== tracked.get(activeId))) reconcileSelection()
+    redraw()
+  }
+  client.reviewChanged?.Connect(receive)
+
+  function watch(next: Mode) {
+    if (mode !== next) {
+      // Keep the hierarchy while the new mode warms, never its old handles.
+      for (const [id, row] of tracked) tracked.set(id, { tree: row.tree })
+      resetSeen = undefined
+      enumerating = true
+      mode = next
+    }
+    reading = undefined
+    staleView = ""
+    client.track(mode)
   }
 
   function refresh(anchor?: Anchor, resume?: Anchor, recover = true, root = anchor?.worktreeId, path = anchor?.path, discardedPath?: string) {
@@ -232,6 +409,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     trees = []
     providers = []
     discoveryErrors = []
+    enumerating = true
     browser.invalidate()
     // Selecting a file retires inspector requests, never sibling inventories.
     const epoch = ++discovery
@@ -305,12 +483,14 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       try {
         const { providerIds } = await client.call("providers", {})
         if (epoch !== discovery) return
+        enumerating = false
         for (const id of providerIds) load(id)
         if (providerIds.length) return
         if (root) error = "Original worktree unavailable"
       } catch (reason) {
         if (epoch !== discovery) return
-        error = String(reason)
+        enumerating = false
+        discoveryErrors = [String(reason)]
       }
       loading = false
       redraw()
@@ -372,7 +552,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   }
 
   function expand(hunk: ContextHunk, side: "above" | "below") {
-    if (loading || !view.hunks.includes(hunk)) return
+    if (loading || reading || staleView || !view.hunks.includes(hunk)) return
     const key = hunk[`${side}Key`]
     const step = expansionStep(hunk, side)
     if (step <= 0) return
@@ -401,6 +581,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       if (!anchor) { if (segments.length) throw new Error("Select a continuous range of visible diff text."); return }
       if (!draft || error || draftKey(draft) !== draftKey(anchor) || draft.excerpt !== anchor.excerpt) {
         controls.close()
+        requested = undefined
         draft = JSON.parse(JSON.stringify(anchor)) as Anchor
         error = ""
         redraw()
@@ -433,6 +614,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     function dismiss() {
       if (draft !== anchor || controls.pending?.(key)) return
       draft = undefined
+      if (client.feed.tracking && staleView) reconcileSelection()
       redraw()
     }
     return ui.col({ ...immediate, key: draftKey(anchor), fill: "surface-1", pad: 10, gap: 6, maxW: 760, minW: 0, maxH: 260, scrollY: true }, [
@@ -479,13 +661,13 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     const above = new Map(view.hunks.map(h => [h.header, h]))
     const below = new Map(view.hunks.map(h => [h.last, h]))
     const children: UiNode[] = []
-    const expandable = !truncated && tree?.provider?.capabilities?.contextExpansion === true
+    const expandable = !staleView && !truncated && tree?.provider?.capabilities?.contextExpansion === true
     function more(h: ContextHunk, side: "above" | "below") {
       const step = expansionStep(h, side)
       if (step <= 0) return
       const active = expanding === `${h[`${side}Key`]}:${side}`
       return ui.button({ text: active ? `Loading ${side}…` : `${side === "above" ? "↑" : "↓"} Expand ${side} · ${step} lines`,
-        variant: "ghost-muted", size: "small", disabled: loading, onPress: () => expand(h, side) })
+        variant: "ghost-muted", size: "small", disabled: loading || !!reading, onPress: () => expand(h, side) })
     }
     const displayed = rows.flatMap((line, row) => {
       if (!visible(line)) return []
@@ -520,12 +702,20 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   }
 
   function render(id: string, paneWidth: number, height: number) {
+    // The thread's Diff action clears the selection in window.ts.
+    if (!id && requested && client.feed.tracking) {
+      requested = undefined
+      if (staleView) task.defer(() => { if (!draft && !requested && staleView) reconcileSelection() })
+    }
     const narrow = paneWidth <= 420
     const px = paneWidth <= 600 ? 12 : 16
     const issues = client.feed.issues.filter(({ anchor }) => anchor && tree && anchor.worktreeId === tree.worktreeId && anchor.repositoryId === tree.repositoryId &&
       anchor.providerId === tree.provider?.id && file && matchesFile(anchor, file))
     const currentMode = modes.find(m => m[0] === mode)
     const supported = (value: Mode) => providers.some(p => p.modes.includes(value))
+    const pending = enumerating || discovering.size > 0
+    const waiting = pending && !trees.length
+    const unavailable = !trees.length && discoveryErrors.length > 0
     function changeMode(value: Mode) {
       if (mode === value || !supported(value)) return
       // The tree reloads expanded roots by mode; keep the provider inventory in place.
@@ -535,23 +725,29 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       files = []
       expanding = error = ""
       loading = comments = false
-      mode = value
+      if (client.feed.tracking) watch(value)
+      else mode = value
       prefs.Set({ ...prefs.Get(), mode })
-      redraw()
+      // Retire outstanding listings even if several mode clicks share a frame.
+      browser.invalidate()
     }
     const nodes = [ui.row({ px, py: 8, align: "center", gap: 4, wrap: true, label: "Diff base" }, [
-      ...modes.filter(([value], i) => i < 3 || supported(value)).map(([value, text, help]) => {
+      ...modes.filter(([value], i) => pending || i < 3 || supported(value)).map(([value, text, help]) => {
         const enabled = supported(value)
-        return ui.row({ ...immediate, key: `mode:${value}`, role: "button", label: text, help, focusable: enabled, disabled: !enabled,
+        return ui.frame({ ...immediate, instantChanges: true, direction: "row", key: `mode:${value}`, role: "button", label: text, help, focusable: enabled, disabled: !enabled,
           selected: mode === value, hoverTransition: "instant", hover: enabled ? "surface-hover" : undefined,
           px: 8, h: 26, radius: 5, center: true, shrink: false, onPress: () => changeMode(value) }, [
           ui.text(text, { size: 13, maxLines: 1, color: !enabled ? "text-weaker" : mode === value ? "text-strong" : "text-base" }),
         ])
       }),
       ui.row({ grow: 1, shrink: false, justify: "end", align: "center", gap: 4 }, [
-        note(`${trees.length} worktrees`),
+        note(waiting || unavailable ? "… worktrees" : `${trees.length} worktrees`),
         ui.iconButton({ icon: "outline-rotate-clockwise", label: "Refresh", help: "Refresh worktrees and changes", size: "small",
-          disabled: loading, onPress: () => { client.refresh(); refresh() } }),
+          disabled: loading, onPress: () => {
+            client.refresh()
+            if (client.feed.tracking) client.track(mode, true)
+            else refresh()
+          } }),
       ]),
     ]), ui.divider({})]
     if (discardResult) nodes.push(ui.row({ ...immediate, px, py: 6, align: "center" }, [
@@ -567,7 +763,8 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       const main: UiNode[] = []
       if (file) {
         const language = languageFor(file.path)
-        main.push(ui.row({ fill: "surface-1", gap: 8, px: 12, py: 10, align: "center" }, [
+        main.push(ui.frame({ ...immediate, key: "inspector-header", direction: "row", instantChanges: true, hoverTransition: "instant",
+          fill: "surface-1", gap: 8, px: 12, py: 10, align: "center" }, [
           ui.text(file.path, { grow: 1, minW: 0, maxLines: 1, help: file.path, size: 12 }),
           ...(issues.length ? [button(`${comments ? "Hide" : "Show"} comments ${issues.length}`, () => { comments = !comments; redraw() })] : []),
           ...(language !== "text" && paneWidth > 600 ? [note(language)] : []),
@@ -577,6 +774,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       }
       if (loading && !expanding) main.push(ui.col({ ...immediate, pad: 20, align: "center" }, [note("Loading changes…")]))
       else if (target) {
+        if (staleView) main.push(note(`Stale · ${staleView} Showing the original snapshot.`))
         if (truncated) main.push(note("Truncated patch · Some lines and discussions may be missing."))
         const active = id ? issues.find(issue => issue.id === id) : undefined
         const anchor = id && (active?.anchor ?? requested)
@@ -595,7 +793,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         main.push(note("Binary file"))
         if (comments && !id) main.push(ui.col({ grow: 1, scrollY: true }, issues.flatMap(issue => [archive(issue.anchor!),
           button("Open original comparison", () => controls.open(issue)), controls.card(issue)])))
-      } else if (!error && !draft && !id) main.push(ui.col({ grow: 1, px: 20, gap: 10, align: "center", justify: "center" }, [
+      } else if (!waiting && !unavailable && !error && !draft && !id) main.push(ui.col({ grow: 1, px: 20, gap: 10, align: "center", justify: "center" }, [
         ui.icon("review", { size: 24, color: "icon-weak" }), ui.text("Select a file to review", { size: 13, weight: "medium", color: "text-strong" }),
         ui.text(`Expand a worktree to see its changed files.\n${currentMode?.[3] || ""}`, { maxW: 320, size: 12, wrap: true, textAlign: "center", color: "text-weak" }),
       ]))
@@ -608,8 +806,11 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     }
     const compact = !narrow && paneWidth <= 600
     const sidebar = ui.col({ ...immediate, key: "review-tree", ...(narrow ? { h: 120 } : { w: compact ? 150 : Math.round(paneWidth * 0.34) }),
-      px: compact ? 3 : 8, py: 10, fill: "bg-weak", label: "Worktrees" }, [browser.render({ trees, mode, tree, file, files, comparison, compact })])
-    const inspector = ui.col({ ...immediate, key: "review-inspector", grow: 1, minW: 0, minH: 0, label: "Diff inspector" }, inspectorContent())
+      px: compact ? 3 : 8, py: 10, fill: "bg-weak", label: "Worktrees" }, [browser.render({ trees, mode, tree, file, files, comparison, compact,
+        tracked: client.feed.tracking ? tracked : undefined,
+        emptyMessage: pending ? "Loading worktrees…" : unavailable ? "Worktrees unavailable." : undefined })])
+    const inspector = ui.frame({ ...immediate, key: "review-inspector", direction: "col", instantChanges: true, hoverTransition: "instant",
+      grow: 1, minW: 0, minH: 0, label: "Diff inspector" }, inspectorContent())
     const panes = [sidebar, ui.divider({ vertical: !narrow }), inspector]
     nodes.push(narrow ? ui.col({ grow: 1, minH: 0 }, panes) : ui.row({ grow: 1, minH: 0 }, panes),
       ui.divider({}), ui.row({ px: 12, py: 6, justify: "between" }, [
@@ -623,6 +824,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     start(_path?: string) {
       if (!client.feed.ready || started) return
       started = true
+      if (client.feed.tracking) { watch(requested?.mode ?? mode); return }
       task.defer(() => { if (!generation) refresh(requested, draft) })
     },
     reveal(anchor: Anchor) {
@@ -631,9 +833,20 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       requested = anchor
       if (target && !locateAnchor(anchor, target, rows).stale) {
         generation++
+        reading = undefined
         loading = false
         expanding = ""
         comments = true
+        if (client.feed.tracking) reconcileSelection()
+        redraw()
+      } else if (started && client.feed.tracking) {
+        generation++
+        file = tree = target = comparison = undefined
+        files = []
+        expanding = error = ""
+        comments = loading = true
+        watch(anchor.mode)
+        reconcileSelection()
         redraw()
       } else if (started) refresh(anchor)
     },

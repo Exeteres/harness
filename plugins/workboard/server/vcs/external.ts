@@ -1,4 +1,4 @@
-import { modes, type ProviderRequest, type ProviderMethod } from "../../shared/provider.ts"
+import { modes, type BatchMethods, type ProviderRequest, type ProviderMethod } from "../../shared/provider.ts"
 import type { Registry } from "./index.ts"
 import { ProviderError, run, type Limits } from "./process.ts"
 
@@ -14,7 +14,7 @@ function object(value: unknown): asserts value is Record<string, unknown> {
   check(value && typeof value === "object" && !Array.isArray(value))
 }
 
-function result(method: ProviderMethod, value: unknown) {
+function result(method: ProviderMethod | keyof BatchMethods, value: unknown) {
   object(value)
   switch (method) {
     case "provider.describe": {
@@ -27,8 +27,20 @@ function result(method: ProviderMethod, value: unknown) {
         check((key === "fileActions" && capabilities[key] === undefined) || typeof capabilities[key] === "boolean")
       }
       const id = text(value.id) ? value.id : name
+      check(capabilities.comparisonLoad === undefined || typeof capabilities.comparisonLoad === "boolean")
       return { ...value, id, modes: supported }
     }
+    case "comparison.load":
+      result("comparison.resolve", value.comparison)
+      result("comparison.files", value)
+      check(Array.isArray(value.files) && value.files.length <= 64 && Array.isArray(value.diffs) && value.files.length === value.diffs.length)
+      check(value.nextCursor === null || text(value.nextCursor))
+      for (const diff of value.diffs) {
+        object(diff)
+        check(text(diff.path) && (!diff.binary || diff.patch === ""))
+        result("comparison.diff", diff)
+      }
+      break
     case "worktree.list":
       check(Array.isArray(value.worktrees))
       return {
@@ -70,8 +82,10 @@ function result(method: ProviderMethod, value: unknown) {
   return value
 }
 
-export function externalProvider(command: string[], limits: Limits): Registry {
-  return (async (method, params, signal) => {
+export type BatchProvider = <K extends keyof BatchMethods>(method: K, input: BatchMethods[K][0], signal: AbortSignal) => Promise<BatchMethods[K][1]>
+
+export function externalProvider(command: string[], limits: Limits): Registry & BatchProvider {
+  return (async (method: ProviderMethod | keyof BatchMethods, params: unknown, signal?: AbortSignal) => {
     const request = { version: 1, id: crypto.randomUUID(), method,
       params: method === "worktree.list" || method === "provider.describe" ? {} : params } as ProviderRequest
     const { stdout } = await run(command, { ...limits, signal, stdin: JSON.stringify(request) })
@@ -85,8 +99,7 @@ export function externalProvider(command: string[], limits: Limits): Registry {
     check(response.version === 1 && response.id === request.id && ("error" in response) !== ("result" in response))
     if ("error" in response) {
       object(response.error)
-      check(text(response.error.code) && text(response.error.message))
-      check(typeof response.error.retryable === "boolean")
+      check(text(response.error.code) && text(response.error.message) && typeof response.error.retryable === "boolean")
       throw new ProviderError(response.error.code, response.error.message, response.error.retryable)
     }
     if (request.method === "comparison.resolve") {
@@ -94,5 +107,5 @@ export function externalProvider(command: string[], limits: Limits): Registry {
       check(response.result.mode === request.params.mode)
     }
     return result(method, response.result)
-  }) as Registry
+  }) as Registry & BatchProvider
 }

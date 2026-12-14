@@ -542,7 +542,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     const badges = provider ? [provider] : providers
     const nodes = [ui.col({ px, py: 12, gap: 10 }, [
       ui.row({ gap: 8, align: "center" }, [
-        ui.icon("branch", { size: 16, color: "icon-weak" }), ui.text("Changes", { size: 13, weight: "medium", color: "text-strong" }),
+        ui.icon("review", { size: 16, color: "icon-weak" }), ui.text("Changes", { size: 13, weight: "medium", color: "text-strong" }),
         ...(!narrow && badges.length ? [ui.col({ px: 4, radius: 3, fill: "surface-2", shrink: true, minW: 0 }, [
           ui.text(badges.map(p => !p.name || p.name === p.id ? p.id : `${p.name} (${p.id})`).join(" · "), { size: 10, color: "text-weak", maxLines: 1,
             help: badges.map(p => `${p.id} · ${p.modes.join(", ")}\n${Object.entries(p.capabilities || {}).filter(([, value]) => value === true).map(([name]) => name).join(", ")}`).join("\n") }),
@@ -618,7 +618,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         if (comments && !id) main.push(ui.col({ grow: 1, scrollY: true }, issues.flatMap(issue => [archive(issue.anchor!),
           button("Open original comparison", () => controls.open(issue)), controls.card(issue)])))
       } else if (!error && !draft && !id) main.push(ui.col({ grow: 1, px: 20, gap: 10, align: "center", justify: "center" }, [
-        ui.icon("code", { size: 24, color: "icon-weak" }), ui.text("Select a file to review", { size: 13, weight: "medium", color: "text-strong" }),
+        ui.icon("review", { size: 24, color: "icon-weak" }), ui.text("Select a file to review", { size: 13, weight: "medium", color: "text-strong" }),
         ui.text(`Expand a worktree to see its changed files.\n${currentMode?.[3] || ""}`, { maxW: 320, size: 12, wrap: true, textAlign: "center", color: "text-weak" }),
       ]))
       if (!loading && !target && id) {

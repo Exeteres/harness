@@ -1,0 +1,61 @@
+export class ProviderError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+export type Limits = {
+  timeoutMs?: number
+  maxBytes?: number
+  diagnostics?: (message: string) => void
+}
+
+type Options = Limits & {
+  signal?: AbortSignal
+  stdin?: string
+  env?: Record<string, string>
+  accept?: number[]
+}
+
+export async function run(argv: string[], options: Options = {}) {
+  const { signal, timeoutMs = 30_000, maxBytes = 16 * 1024 * 1024 } = options
+  signal?.throwIfAborted()
+  const child = Bun.spawn(argv, {
+    stdin: options.stdin === undefined ? "ignore" : Buffer.from(options.stdin),
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { ...process.env, ...options.env },
+  })
+  let bytes = 0
+  async function read(stream: ReadableStream<Uint8Array>) {
+    const chunks: Uint8Array[] = []
+    for await (const chunk of stream) {
+      bytes += chunk.length
+      if (bytes > maxBytes) throw new ProviderError("OUTPUT_LIMIT", "Provider output limit exceeded")
+      chunks.push(chunk)
+    }
+    return Buffer.concat(chunks).toString("utf8")
+  }
+  const stopped = Promise.withResolvers<never>()
+  const abort = () => stopped.reject(signal!.reason)
+  signal?.addEventListener("abort", abort, { once: true })
+  const timer = setTimeout(() => stopped.reject(new ProviderError("TIMEOUT", "Provider timed out")), timeoutMs)
+  try {
+    const [stdout, stderr, status] = await Promise.race([
+      Promise.all([read(child.stdout), read(child.stderr), child.exited]),
+      stopped.promise,
+    ])
+    if (stderr && !options.accept?.includes(status)) options.diagnostics?.(stderr)
+    if (status !== 0 && !options.accept?.includes(status)) {
+      throw new ProviderError("TRANSPORT_ERROR", `Provider exited with status ${status}`)
+    }
+    return { stdout, status }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener("abort", abort)
+    if (child.exitCode === null) child.kill("SIGKILL")
+  }
+}

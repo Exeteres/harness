@@ -1,0 +1,190 @@
+import type { Input, Method, Output, rpcId } from "../shared/rpc.ts"
+import type { Issue, IssueSummary } from "../shared/types.ts"
+
+const id: typeof rpcId = "workboard"
+const local = { server: "local" }
+
+export function rpcError(response: ServerResponse, method: Method) {
+  const body = response.json?.error ?? response.json
+  const code = body?.data?.code || body?.type || `HTTP ${response.status}`
+  const detail = body?.message || response.error || `Workboard ${method} failed`
+  return Object.assign(new Error(`${code}: ${detail}`), { code, recovery: body?.data?.recovery })
+}
+
+export function conflict(error: unknown, category: "comparison" | "version" | "delivery") {
+  const { code, recovery } = error as { code?: string; recovery?: string } ?? {}
+  const expected = { comparison: "comparison_stale", version: "version_conflict", delivery: "delivery_conflict" }
+  const action = { comparison: "resolve_again", version: "reload_issue", delivery: "check_delivery" }
+  return code?.toLowerCase() === expected[category] || recovery === action[category]
+}
+
+export function connect(ctx: WindowContext, redraw: () => void) {
+  const server = ctx.GetService("Server")
+  const directory = ctx.GetService("App").PluginDataDir()
+  const feed = { issues: [] as IssueSummary[], loading: false, error: "", ready: false }
+  const search = { query: "", results: [] as IssueSummary[], loading: false, error: "" }
+  const threads = new Map<string, Issue>()
+  const visible = new Map<string, string>()
+  const reads = new Map<string, number>()
+  let revalidate = false
+  let started = false
+  let dirty = false
+  let seq = -1
+  let retry: TaskHandle | undefined
+  let backoff = 1
+  let searchVersion = 0
+  const reconnected = ctx.CreateSignal()
+
+  async function rpc<K extends Method>(method: K, input: Input<K>): Promise<Output<K>> {
+    const response = await server.RpcAsync(id, method, input, local)
+    if (!response.ok) throw rpcError(response, method)
+    const result = response.json?.output ?? response.json?.data?.output
+    if (result == null) throw new Error(`Missing output from Workboard ${method}`)
+    return result
+  }
+
+  async function verify() {
+    const info = await rpc("storageInfo", {})
+    if (!directory || info.pluginDataDir !== directory) {
+      feed.ready = false
+      throw new Error(`Workboard storage mismatch. Desktop: ${directory}; local server: ${info.pluginDataDir}. Configure both to use the same directory.`)
+    }
+    feed.ready = true
+  }
+
+  async function call<K extends Method>(method: K, input: Input<K>): Promise<Output<K>> {
+    if (!feed.ready) throw new Error(feed.error || "Waiting for the local Workboard server")
+    if (["create", "reply", "setStatus", "link", "unlink", "claimDelivery", "finishDelivery", "reconcileDelivery"].includes(method)) await verify()
+    return rpc(method, input)
+  }
+
+  function remember(issue: Issue) {
+    const previous = threads.get(issue.id)
+    if (previous && previous.version > issue.version) return
+    if (previous) {
+      // Delivery updates are independent of issue versions and can race a reply.
+      const byId = new Map([previous.root, ...previous.replies].map(m => [m.id, m.delivery]))
+      for (const message of [issue.root, ...issue.replies]) {
+        const old = byId.get(message.id)
+        const next = message.delivery
+        if (old && (!next || old.state === "sent" || old.updatedAt > next.updatedAt ||
+          (old.updatedAt === next.updatedAt && next.state === "pending"))) message.delivery = old
+      }
+    }
+    threads.set(issue.id, issue)
+    redraw()
+  }
+
+  async function load(issueId: string) {
+    const generation = (reads.get(issueId) || 0) + 1
+    reads.set(issueId, generation)
+    const issue = await call("get", { issueId })
+    if (generation === reads.get(issueId) || issue.version > (threads.get(issueId)?.version ?? -1)) remember(issue)
+  }
+
+  async function list(query?: string) {
+    const issues = new Map<string, IssueSummary>()
+    const filter = query ? { query } : {}
+    let page = await call("list", filter)
+    const watermark = page.seq
+    while (true) {
+      for (const issue of page.issues) issues.set(issue.id, issue)
+      if (!page.next) break
+      page = await call("list", { ...filter, cursor: page.next })
+    }
+    return { issues: Array.from(issues.values()), watermark }
+  }
+
+  function find(text: string) {
+    const version = ++searchVersion
+    const query = text.trim()
+    search.query = query
+    search.loading = !!query
+    search.error = ""
+    redraw()
+    if (!query) return
+    task.delay(0.18, async () => {
+      if (version !== searchVersion) return
+      try {
+        const page = await list(query)
+        if (version === searchVersion) search.results = page.issues
+      } catch (reason) {
+        if (version === searchVersion) search.error = String(reason)
+      } finally {
+        if (version === searchVersion) { search.loading = false; redraw() }
+      }
+    })
+  }
+
+  async function snapshot() {
+    const { issues, watermark } = await list()
+    for (const issue of issues) {
+      const cached = threads.get(issue.id)
+      if (cached && cached.version < issue.version) await load(issue.id)
+    }
+    feed.issues = issues
+    if (search.query) find(search.query)
+    seq = watermark
+  }
+
+  async function sync() {
+    started = true
+    if (feed.loading) {
+      dirty = true
+      return
+    }
+    if (retry) task.cancel(retry)
+    retry = undefined
+    feed.loading = true
+    redraw()
+    try {
+      do {
+        dirty = false
+        const restored = revalidate || (!feed.ready && seq >= 0)
+        revalidate = false
+        await verify()
+        if (seq < 0) await snapshot()
+        if (restored) {
+          reconnected.Fire()
+          for (const issueId of new Set(visible.values())) await load(issueId)
+        }
+        const page = await call("changes", { after: seq })
+        if (page.changes.length || page.next < seq) {
+          await snapshot()
+          dirty = true
+        }
+      } while (dirty)
+      feed.error = ""
+      backoff = 1
+    } catch (error) {
+      feed.ready = false
+      feed.error = String(error)
+      retry = task.delay(backoff, () => { retry = undefined; refresh() })
+      backoff = Math.min(30, backoff * 2)
+    } finally {
+      feed.loading = false
+      redraw()
+    }
+  }
+
+  function refresh() {
+    task.spawn(sync)
+  }
+
+  server.OnEvent(`rpc.${id}.changed`, local).Connect(() => { if (started) refresh() })
+  server.OnEvent(`rpc.${id}.deliveryChanged`, local).Connect(event => {
+    const issueId = event.data?.issueId ?? event.data?.data?.issueId
+    if (issueId && feed.ready && threads.has(issueId)) task.spawn(async () => {
+      try { await load(issueId) } catch { refresh() }
+    })
+  })
+  function checkLocal() {
+    if (!started) return
+    revalidate = true
+    refresh()
+  }
+  // Connected follows the active server. Only a local RPC determines readiness.
+  server.Connected.Connect(checkLocal)
+  ctx.GetService("Servers").Changed.Connect(checkLocal)
+  return { feed, threads, visible, call, load, remember, refresh, sync, search, find, reconnected }
+}

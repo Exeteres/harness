@@ -123,6 +123,37 @@ function tracking() {
   return { ...h, warm, pick }
 }
 
+test("the instant footer follows closed roots, pages, overlapping reads and mode retirement without idle text", async () => {
+  const h = tracking()
+  const footer = (width = 320) => h.nodesFor(false, width).find(n => n.props?.key === "review-footer")
+  const labels = (width?: number) => footer(width).children.map((n: any) => n.props)
+  const explanation = "Merge base → working copy"
+  expect(labels()).toEqual([explanation])
+  expect(footer().props).toMatchObject({ instantChanges: true, layout: false, enter: "none", exit: "none" })
+  h.emit([], { complete: false, progress: { stage: "indexing", done: 1, total: 3 } })
+  expect(labels()).toEqual([explanation, "Indexing worktrees · 33%"])
+  h.emit([h.warm("one")], { reset: true, more: true, remaining: 3 })
+  expect(labels(1024)).toEqual([explanation, "Indexing worktrees · 25%"])
+  h.emit([h.warm("west", 1)], { progress: { stage: "loading", done: 2, total: 4 } })
+  expect(labels()).toEqual([explanation, "Loading changes · 50%"])
+  h.redraw.mockClear()
+  h.emit([], { progress: { stage: "loading", done: 501, total: 1000 } })
+  expect(h.redraw).not.toHaveBeenCalled()
+  h.row().onPress()
+  h.row("file", target.path).onPress()
+  h.emit([])
+  expect(labels()).toEqual([explanation, "Loading changes · 0%"])
+  expect(h.find("Loading changes…")).toBeUndefined()
+  await h.flush()
+  expect(labels()).toEqual([explanation])
+  h.emit([], { progress: { stage: "loading", done: 3, total: 4 } })
+  h.find("mode:working").onPress()
+  h.emit([], { progress: { stage: "loading", done: 9, total: 10 } })
+  h.emit([], { reset: true }, "working")
+  expect(labels()).toEqual(["Staged + unstaged changes"])
+  expect(h.find("Select text to comment")).toBeUndefined()
+})
+
 test("warm closed roots are searchable without discovery or row reads; resets span pages and offline discussions survive", async () => {
   const h = tracking()
   expect(h.client.track).toHaveBeenCalledTimes(1)
@@ -278,7 +309,8 @@ test("startup waits for the feed, provider enumeration and the last empty root r
   h.panel.start()
   function pending() {
     expect(h.find("No worktrees found.")).toBeUndefined()
-    expect(h.find("Loading worktrees…")).toBeDefined()
+    expect(h.find("Loading worktrees…")).toBeUndefined()
+    expect(h.nodesFor().some(n => n.props?.startsWith?.("Indexing worktrees · "))).toBe(h.client.feed.ready)
     expect(h.find("0 worktrees")).toBeUndefined()
     expect(h.find("Select a file to review")).toBeUndefined()
     expect(h.find("mode:unstaged").disabled).toBe(true)
@@ -304,10 +336,10 @@ test("failed discovery is not empty and late enumeration cannot finish a newer r
   h.nodesFor().find(n => n.props?.label === "Refresh").props.onPress()
   old.resolve({ providerIds: [] })
   await first
-  expect(h.find("Loading worktrees…")).toBeDefined()
+  expect(h.find("Indexing worktrees · 0%")).toBeDefined()
   h.client.call = async () => { throw new Error("offline") }
   await h.flush()
-  expect(h.find("Loading worktrees…")).toBeUndefined()
+  expect(h.find("Indexing worktrees · 0%")).toBeUndefined()
   expect(h.find("No worktrees found.")).toBeUndefined()
   expect(h.find("Error: offline")).toBeDefined()
 })
@@ -372,7 +404,7 @@ test("rapid mode round trip retires stale reads before render and persistent con
   expect(h.row("status").help).toContain("expired")
 })
 
-test("native repeated ranges do not redraw; select-all moves the same diff's inline draft", async () => {
+test("native repeated ranges do not redraw; select-all updates the dock below the same diff", async () => {
   const h = fixture()
   await h.open()
   const diff = h.find("selectableDiff")
@@ -388,7 +420,11 @@ test("native repeated ranges do not redraw; select-all moves the same diff's inl
   expect(all.key).toBe(diff.key)
   expect(all.highlights.map((p: any) => p.row)).toEqual([0, 1, 2])
   expect(all.rows[1].after).toBeUndefined()
-  expect(all.rows[2].after).toBeDefined()
+  expect(all.rows[2].after).toBeUndefined()
+  const inspector = h.nodesFor().find(n => n.props?.key === "review-inspector")
+  expect(inspector.children.at(-2).type).toBe("selectableDiff")
+  expect(inspector.children.at(-1).props.key).toBe(all.keepVisibleRange.key)
+  expect(all.keepVisibleRange).toMatchObject({ startRow: 0, endRow: 2, activeRow: 2 })
 })
 
 test("reply keeps source context outside the scrolling native diff and the thread inline across resize", async () => {
@@ -476,7 +512,7 @@ test("a slow sibling does not block inspection or scoped retries, and arriving r
   await h.next()()
   const west = h.next()
   await h.flush()
-  expect(h.find("Loading worktrees: west…")).toBeDefined()
+  expect(h.find("Indexing worktrees · 66%")).toBeDefined()
   h.row().onPress()
   h.row()
   await h.flush()
@@ -522,7 +558,7 @@ function contextPatch(count: number) {
   return `@@ -${start},${count + 1} +${start},${count + 1} @@\n${" same\n".repeat(count)}-x\n+y`
 }
 
-test("stale expansion leaves the original diff and inline draft mounted without rediscovery", async () => {
+test("stale expansion leaves the original diff and docked draft mounted without rediscovery", async () => {
   const h = fixture(false, count => {
     if (count > 4) throw Object.assign(new Error("expired"), { code: "COMPARISON_STALE" })
     return contextPatch(count)

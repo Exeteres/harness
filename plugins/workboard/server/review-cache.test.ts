@@ -40,18 +40,25 @@ test("startup warms only mounted roots, pages the inventory, and serves both con
   const cache = reviewCache(registry, registry.providerIds)
   const input = { clientId: "window", mode: "all" as const }
   try {
+    expect(cache.track(input).progress).toEqual({ stage: "indexing", done: 0, total: 1 })
     await ready.promise
     let page = cache.track(input)
     expect(page.reset).toBe(true)
+    expect(page.remaining).toBe(995)
+    expect(page).not.toHaveProperty("progress")
     const rows = [...page.rows]
     while (page.more) {
       page = cache.track({ ...input, after: page.next })
       expect(page.reset).toBe(false)
+      expect(page).not.toHaveProperty("progress")
       rows.push(...page.rows)
     }
     expect(rows).toHaveLength(1095)
+    expect(page.remaining).toBe(0)
     expect(page.complete).toBe(true)
-    expect(cache.track({ ...input, after: page.next }).rows).toEqual([])
+    const unchanged = cache.track({ ...input, after: page.next })
+    expect(unchanged.rows).toEqual([])
+    expect(unchanged).not.toHaveProperty("progress")
     const active = rows.filter(r => r.comparison)
     expect(active).toHaveLength(1)
     const { tree, files, comparison } = active[0]
@@ -63,6 +70,30 @@ test("startup warms only mounted roots, pages the inventory, and serves both con
     expect(calls).toEqual(["provider.describe", "worktree.list", "comparison.load", "comparison.load", "comparison.resolve"])
     await cache.close()
     await expect(read(3)).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+  } finally { await cache.close() }
+})
+
+test("an unchanged refresh wakes a reader when the scan settles without any new rows", async () => {
+  const { registry } = fixture(script.replace("length:1095", "length:0"))
+  let done = Promise.withResolvers<void>()
+  const cache = reviewCache(Object.assign(async (...args: Parameters<typeof registry>) => {
+    const result = await registry(...args)
+    setImmediate(done.resolve)
+    return result
+  }, registry) as typeof registry, registry.providerIds)
+  const input = { clientId: "window", mode: "all" as const }
+  try {
+    await done.promise
+    expect(cache.track(input)).not.toHaveProperty("progress")
+    done = Promise.withResolvers<void>()
+    const page = cache.track({ ...input, refresh: true })
+    expect(page.progress?.stage).toBe("indexing")
+    const before = cache.revision()
+    await done.promise
+    expect(cache.revision()).not.toBe(before)
+    const idle = cache.track({ ...input, after: page.next })
+    expect(idle.rows).toEqual([])
+    expect(idle).not.toHaveProperty("progress")
   } finally { await cache.close() }
 })
 

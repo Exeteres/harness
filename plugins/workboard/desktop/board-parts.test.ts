@@ -38,26 +38,27 @@ function host(drafts: any = {}) {
       return { Get: () => structuredClone(values[name]), Set: (v: any) => { values[name] = structuredClone(v); Changed.Fire(v) }, Changed }
     } },
   }
-  let board: any
+  let board: any, review: any
   const ctx: any = {
     GetService: (name: string) => services[name], CreateSignal: signal, AddCommand() {}, AddDialog() {},
-    AddPanel(spec: any) { if (spec.id === "board") board = spec },
+    AddPanel(spec: any) { if (spec.id === "board") board = spec; else if (spec.id === "review") review = spec },
     CreateEditor(text: string) {
       const Changed = signal()
       return { Text: () => text, Changed, SetText(next: string) { text = next; Changed.Fire(next) } }
     },
   }
   function render(width = 320) { return board.render({}, { width }) }
-  function find(label: string) {
+  function find(label: string, panel = board) {
     const nodes: any[] = []
     function walk(node: any) {
+      if (!node) return
       nodes.push(node)
       if (Array.isArray(node.children)) node.children.forEach(walk)
     }
-    walk(render())
+    walk(panel.render({}, { width: 320, height: 760 }))
     return nodes.find(n => n.type === label || n.props.text === label || n.props === label || n.props.key === label)?.props
   }
-  return { ctx, rpc, calls, flush, values, find, services, render, focus: () => board.onFocus({}) }
+  return { ctx, rpc, calls, flush, values, find, services, render, focus: () => board.onFocus({}), inReview: (key: string) => find(key, review) }
 }
 
 test("Board keeps a single scrolling feed with the reply history attached to its root", async () => {
@@ -66,7 +67,7 @@ test("Board keeps a single scrolling feed with the reply history attached to its
   const issues = [1, 2, 3].map(number => ({ id: `i${number}`, number, status: "open", statusBy: author, statusAt: 1,
     root: { id: `m${number}`, body: `Root ${number}`, author, createdAt: 1 }, replyCount: 0, version: 1 }))
   h.rpc.list = () => ({ issues, seq: 3 })
-  h.rpc.get = () => ({ ...issues[0], replies: [1, 2].map(n => ({ id: `r${n}`, author, body: `Answer ${n}`, createdAt: 1 })) })
+  h.rpc.get = () => ({ ...issues[0], replies: [1, 2].map(n => ({ id: `r${n}`, author, body: `Answer ${n}`, createdAt: n + 1 })) })
   require("./window.ts").setup(h.ctx)
   await h.flush()
   h.find("Reply").onPress()
@@ -88,7 +89,74 @@ test("Board keeps a single scrolling feed with the reply history attached to its
     const messages = nodes.filter(n => n.type === "thread")
     expect(messages.every(n => n.props.presentation === "content")).toBe(true)
     expect(messages.flatMap(n => n.props.messages.map((m: any) => m.id))).toEqual(["m1", "r1", "r2", "m2", "m3"])
+    expect(messages.map(n => n.props.copyMenu)).toEqual([
+      { text: "Root 1", createdAt: 1 }, { text: "Answer 1", createdAt: 2 }, { text: "Answer 2", createdAt: 3 },
+      { text: "Root 2", createdAt: 1 }, { text: "Root 3", createdAt: 1 },
+    ])
   }
+})
+
+test("Board interleaves repeated transitions and replies by issue version when timestamps tie", async () => {
+  const h = host()
+  h.services.I18n.Date = (time: number) => `time ${time}`
+  const author = { kind: "user", name: "Sam" }
+  const agent = { kind: "agent", agent: "Reviewer", sessionId: "s" }
+  const issue = { id: "i", number: 7, version: 8, status: "open", statusBy: author, statusAt: 30, replyCount: 3,
+    root: { id: "root", author, body: "Question", sequence: 7, createdAt: 10 },
+    replies: [21, 33, 54].map((sequence, i) => ({ id: `r${i}`, author, sequence, createdAt: 20, body: `Answer ${i}` })),
+    statusHistory: [
+      { version: 1, status: "open", author, createdAt: 10 },
+      { version: 3, status: "resolved", author: agent, createdAt: 20 },
+      { version: 5, status: "open", author, createdAt: 20 },
+      { version: 6, status: "resolved", author: agent, createdAt: 20 },
+      { version: 8, status: "open", author, createdAt: 30 },
+    ] }
+  h.rpc.list = () => ({ issues: [issue], seq: 60 })
+  h.rpc.get = () => issue
+  require("./window.ts").setup(h.ctx)
+  await h.flush()
+  h.find("3 replies").onPress()
+  await h.flush()
+  expect(h.find("History")).toBeUndefined()
+  function flatten(node: any): any[] { return [node, ...(Array.isArray(node.children) ? node.children.flatMap(flatten) : [])] }
+  const nodes = flatten(h.render())
+  expect(nodes.filter(n => n.props.copyMenu).map(n => n.props.copyMenu.text)).toEqual(["Question", "Answer 0", "Answer 1", "Answer 2"])
+  expect(nodes.flatMap(n => n.type === "thread" ? [n.props.messages[0].id] :
+    n.type === "text" && n.props.includes("this issue") ? [n.props] : [])).toEqual([
+    "root", "Sam opened this issue · time 10", "r0", "Reviewer resolved this issue · time 20", "r1",
+    "Sam reopened this issue · time 20", "Reviewer resolved this issue · time 20", "r2", "Sam reopened this issue · time 30",
+  ])
+})
+
+test("Board immediately appends resolve and reopen to a discussion with no replies and keeps the editor", async () => {
+  const h = host()
+  const author = { kind: "user" }
+  let issue = { id: "i", number: 1, version: 1, status: "open", statusBy: author, statusAt: 1, replyCount: 0,
+    root: { id: "root", author, body: "Question", createdAt: 1 }, replies: [],
+    statusHistory: [{ version: 1, status: "open", author, createdAt: 1 }] }
+  h.rpc.list = () => ({ issues: [issue], seq: issue.version })
+  h.rpc.get = () => issue
+  h.rpc.setStatus = ({ expectedVersion, status }: any) => {
+    const version = expectedVersion + 1
+    issue = { ...issue, version, status, statusAt: version, statusHistory: [...issue.statusHistory, { version, status, author, createdAt: version }] }
+    return issue
+  }
+  require("./window.ts").setup(h.ctx)
+  await h.flush()
+  h.find("Reply").onPress()
+  await h.flush()
+  const editor = h.find("composer:i").editor
+  editor.SetText("unsent reply")
+  expect(h.find("You opened this issue · today")).toBeDefined()
+  h.find("Resolve").onPress()
+  await h.flush()
+  expect(h.find("You resolved this issue · today")).toBeDefined()
+  h.find("Reopen").onPress()
+  await h.flush()
+  expect(h.find("You reopened this issue · today")).toBeDefined()
+  expect(h.find("composer:i").editor).toBe(editor)
+  expect(editor.Text()).toBe("unsent reply")
+  expect(h.find("History")).toBeUndefined()
 })
 
 test("Board renders native previews in the panel pass and progressively exposes older issues", async () => {
@@ -254,6 +322,48 @@ test("tree-only preferences default to Open and later Review writes cannot erase
   expect(h.values.preferences).toEqual({ mode: "branch", foldedDirectories: ["src"] })
 })
 
+test("the same discussion opts into a copy menu in Board only", async () => {
+  const h = host()
+  const author = { kind: "user" }
+  const anchor = { worktreeId: "offline", path: "test.ts", side: "new", startLine: 1, endLine: 1, mode: "all", snapshotId: "snap", excerpt: "x" }
+  const root = { id: "root", author, body: "Question", createdAt: 1700000000123 }
+  const issue = { id: "i", number: 1, anchor, worktreeId: anchor.worktreeId, status: "open", statusBy: author, statusAt: 1,
+    version: 1, root, replies: [], replyCount: 0 }
+  h.rpc.list = () => ({ issues: [issue], seq: 1 })
+  h.rpc.get = () => issue
+  h.rpc.links = () => ({ sessions: [] })
+  h.rpc.providers = () => ({ providers: [] })
+  require("./window.ts").setup(h.ctx)
+  await h.flush()
+  expect(h.find("issue:i").copyMenu).toEqual({ text: root.body, createdAt: root.createdAt })
+  h.find("Review").onPress()
+  await h.flush()
+  const timeline = h.inReview("thread:i:all")
+  expect(timeline.messages[0].text).toBe(root.body)
+  expect(timeline).not.toHaveProperty("copyMenu")
+})
+
+test("Board copy targets raw Markdown and never substitutes an attachment placeholder or data URL", async () => {
+  const h = host()
+  const author = { kind: "user" }
+  const file = { id: "file", name: "example.txt", mime: "text/plain", sha256: "digest", size: 2 }
+  const root = { id: "m", author, body: "", createdAt: 123, attachments: [file], parts: [{ type: "file", attachmentId: file.id }] }
+  const body = "  **hello**\n\n```ts\nconst a = 1\n```\n"
+  const issue = { id: "i", root, status: "open", statusBy: author, statusAt: 1, version: 2, replyCount: 1,
+    replies: [{ id: "r", author, body, createdAt: 456 }] }
+  h.rpc.list = () => ({ issues: [issue], seq: 2 })
+  h.rpc.get = () => issue
+  h.rpc.readAttachment = () => ({ ...file, base64: "SGk=" })
+  require("./window.ts").setup(h.ctx)
+  await h.flush()
+  expect(h.find("issue:i").copyMenu).toEqual({ text: "", createdAt: 123 })
+  h.find("1 reply").onPress()
+  await h.flush()
+  expect(h.find("issue:i").messages[0].attachments[0].dataUrl).toBe("data:text/plain;base64,SGk=")
+  expect(h.find("issue:i").copyMenu).toEqual({ text: "", createdAt: 123 })
+  expect(h.find("reply:r").copyMenu).toEqual({ text: body, createdAt: 456 })
+})
+
 test("ordered native parts preserve named actors, files and references outside the feed", async () => {
   const h = host()
   const author = { kind: "agent", name: "Ada", agent: "review", agentId: "agent-7" }
@@ -269,9 +379,10 @@ test("ordered native parts preserve named actors, files and references outside t
   h.rpc.readAttachment = () => ({ ...file, base64: "SGk=" })
   require("./window.ts").setup(h.ctx)
   await h.flush()
-  h.find("thread")
+  expect(h.find("issue:first").copyMenu).toEqual({ text: "beforeafter", createdAt: 1 })
   await h.flush()
   const rows = h.find("thread").messages
+  expect(h.find("issue:first").copyMenu).toEqual({ text: "beforeafter", createdAt: 1 })
   expect(h.find("issue:first").presentation).toBe("content")
   expect(rows.map((r: any) => r.attachments?.[0]?.dataUrl || r.text)).toEqual([
     "before", "data:text/plain;base64,SGk=", "Issue ↗ 1 · Message", "after", "Issue ↗ 2 · Issue",

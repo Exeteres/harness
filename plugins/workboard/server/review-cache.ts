@@ -10,6 +10,7 @@ type View = {
   entries: Map<string, Entry>
   errors: Map<string, ProviderFailure[]>
   engine: ReturnType<typeof createTracking>
+  activity?: string
 }
 
 // Keep the last complete listing per checkout. A new server or a retired mode
@@ -19,6 +20,15 @@ export function reviewCache(provider: ReturnType<typeof createRegistry>, provide
   const clients = new Map<string, { mode: Mode; expires: number }>()
   const retiring = new Set<Promise<void>>()
   let revision = 0, closed = false
+
+  // Sample on reads and the existing notification tick, never per file. A
+  // client that observed a busy page must also be woken when it becomes idle.
+  function sample(view: View) {
+    const progress = view.engine.progress()
+    const activity = progress && `${progress.stage}:${Math.floor(100 * progress.done / progress.total)}`
+    if (activity !== view.activity) { view.activity = activity; revision++ }
+    return progress
+  }
 
   function put(view: View, row: ReviewRow) {
     const id = row.tree.worktreeId
@@ -139,22 +149,28 @@ export function reviewCache(provider: ReturnType<typeof createRegistry>, provide
     reconcile()
     const view = views.get(mode)!
     if (input.refresh) view.engine.refresh()
+    const progress = sample(view)
     const cursor = after?.startsWith(view.prefix) ? Number(after.slice(view.prefix.length)) : NaN
     const reset = !Number.isSafeInteger(cursor) || cursor < 0 || cursor > revision
     const rows: ReviewRow[] = []
-    let next = revision, more = false, size = 0
+    let next = revision, remaining = view.entries.size, size = 0
     for (const entry of view.entries.values()) {
+      if (rows.length >= 100 || size >= 512 * 1024) break
+      remaining--
       if (!reset && entry.revision <= cursor) continue
-      if (rows.length >= 100 || size >= 512 * 1024) { more = true; break }
       rows.push(entry.row)
       size += JSON.stringify(entry.row).length
       next = entry.revision
     }
-    return { rows, next: view.prefix + (more ? next : revision), reset, more,
+    // RPC validates the object before JSON encoding. Optional fields must be absent when idle.
+    return { rows, next: view.prefix + (remaining ? next : revision), reset, more: remaining > 0, remaining, ...(progress && { progress }),
       complete: providerIds.every(id => view.errors.has(id)), errors: [...view.errors.values()].flat() }
   }
 
-  return { track, reconcile, revision: () => String(revision),
+  return { track, reconcile, revision() {
+      for (const view of views.values()) sample(view)
+      return String(revision)
+    },
     refresh(id: string) { for (const view of views.values()) view.engine.refresh(id) },
     async close() {
       closed = true

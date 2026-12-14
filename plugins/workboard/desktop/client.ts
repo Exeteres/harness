@@ -4,6 +4,11 @@ import type { Mode } from "../shared/provider.ts"
 
 const id: typeof rpcId = "workboard"
 const local = { server: "local" }
+// The event connection may be ready before local plugin registration.
+const registrationDelays = [0.25, 0.5, 1, 2]
+function unavailable(error: unknown) {
+  return (error as { code?: string })?.code === "rpc.unavailable"
+}
 
 export function rpcError(response: ServerResponse, method: Method) {
   const body = response.json?.error ?? response.json
@@ -23,7 +28,7 @@ export function conflict(error: unknown, category: "comparison" | "version" | "d
 export function connect(ctx: WindowContext, redraw: () => void) {
   const server = ctx.GetService("Server")
   const directory = ctx.GetService("App").PluginDataDir()
-  const feed = { issues: [] as IssueSummary[], loading: false, error: "", ready: false, tracking: false, autoOpen: false, autoOpenDirectory: "" }
+  const feed = { issues: [] as IssueSummary[], loading: false, error: "", reviewError: "", ready: false, tracking: false, autoOpen: false, autoOpenDirectory: "" }
   const search = { query: "", results: [] as IssueSummary[], loading: false, error: "" }
   const threads = new Map<string, Issue>()
   const visible = new Map<string, string>()
@@ -34,6 +39,7 @@ export function connect(ctx: WindowContext, redraw: () => void) {
   let seq = -1
   let retry: TaskHandle | undefined
   let backoff = 1
+  let registrationFailures = 0, trackFailures = 0
   let searchVersion = 0
   const reconnected = ctx.CreateSignal()
   const online = ctx.CreateSignal()
@@ -65,6 +71,7 @@ export function connect(ctx: WindowContext, redraw: () => void) {
   }
 
   const reviewChanged = ctx.CreateSignal<[Mode, Output<"track">]>()
+  const reviewSync = ctx.CreateSignal<[Mode, boolean]>()
   let clientId: string | undefined, mode: Mode | undefined, after: string | undefined
   let generation = 0, reading = false, queued = false, force = false
   let heartbeat: TaskHandle | undefined
@@ -72,9 +79,12 @@ export function connect(ctx: WindowContext, redraw: () => void) {
     if (!feed.tracking) return
     clientId ??= ctx.GetService("System").RandomId()
     if (mode !== next || refresh) {
+      if (mode !== next) feed.reviewError = ""
+      trackFailures = 0
       generation++
       mode = next
       after = undefined
+      reviewSync.Fire(next, true)
     }
     force ||= refresh
     if (reading) { queued = true; return }
@@ -82,30 +92,41 @@ export function connect(ctx: WindowContext, redraw: () => void) {
     if (heartbeat) task.cancel(heartbeat)
     reading = true
     task.spawn(async () => {
+      let delay = 20
+      let epoch = generation
       try {
         do {
           queued = false
-          const epoch = generation, requested = mode!, refresh = force
+          epoch = generation
+          const requested = mode!, refresh = force
           force = false
           const page = await call("track", { clientId: clientId!, mode: requested, after, refresh })
           if (epoch !== generation || !feed.ready) continue
+          if (!page.more) {
+            trackFailures = 0
+            if (feed.reviewError) { feed.reviewError = ""; redraw() }
+          }
           reviewChanged.Fire(requested, page)
           if (epoch === generation) after = page.next
           queued ||= page.more
         } while (queued && feed.ready)
-      } catch {
+      } catch (reason) {
         // Keep the last good view. Rebuild the cursor after reconnect or a missed page.
         after = undefined
+        if (epoch !== generation || !feed.ready) return
+        if (unavailable(reason) && trackFailures < registrationDelays.length) delay = registrationDelays[trackFailures++]
+        else feed.reviewError = String(reason)
+        reviewSync.Fire(mode!, false)
       } finally {
         reading = false
-        heartbeat = task.delay(queued ? 0.1 : 20, () => track(mode!))
+        heartbeat = task.delay(queued ? 0.1 : delay, () => { heartbeat = undefined; track(mode!) })
       }
     })
   }
   reconnected.Connect(() => {
     generation++
     after = undefined
-    if (mode) track(mode)
+    if (mode) { reviewSync.Fire(mode, true); track(mode) }
   })
   server.OnEvent(`rpc.${id}.reviewChanged`, local).Connect(() => { if (mode) track(mode) })
 
@@ -191,7 +212,7 @@ export function connect(ctx: WindowContext, redraw: () => void) {
     try {
       do {
         dirty = false
-        const restored = revalidate || (!feed.ready && seq >= 0)
+        const restored = revalidate || (!feed.ready && (seq >= 0 || !!mode))
         revalidate = false
         await verify()
         const initial = seq < 0
@@ -208,12 +229,18 @@ export function connect(ctx: WindowContext, redraw: () => void) {
         }
       } while (dirty)
       feed.error = ""
+      registrationFailures = 0
       backoff = 1
     } catch (error) {
       feed.ready = false
-      feed.error = String(error)
-      retry = task.delay(backoff, () => { retry = undefined; refresh() })
-      backoff = Math.min(30, backoff * 2)
+      if (mode) reviewSync.Fire(mode, false)
+      let delay = backoff
+      if (unavailable(error) && registrationFailures < registrationDelays.length) delay = registrationDelays[registrationFailures++]
+      else {
+        feed.error = String(error)
+        backoff = Math.min(30, backoff * 2)
+      }
+      retry = task.delay(delay, () => { retry = undefined; refresh() })
     } finally {
       feed.loading = false
       redraw()
@@ -222,6 +249,11 @@ export function connect(ctx: WindowContext, redraw: () => void) {
 
   function refresh() {
     task.spawn(sync)
+  }
+
+  function reconnect() {
+    refresh()
+    if (mode && feed.ready && feed.reviewError) track(mode)
   }
 
   server.OnEvent(`rpc.${id}.changed`, local).Connect(() => { if (started) refresh() })
@@ -239,5 +271,5 @@ export function connect(ctx: WindowContext, redraw: () => void) {
   // Connected follows the active server. Only a local RPC determines readiness.
   server.Connected.Connect(checkLocal)
   ctx.GetService("Servers").Changed.Connect(checkLocal)
-  return { feed, threads, visible, call, load, remember, refresh, sync, search, find, reconnected, online, track, reviewChanged }
+  return { feed, threads, visible, call, load, remember, refresh, reconnect, sync, search, find, reconnected, online, track, reviewChanged, reviewSync }
 }

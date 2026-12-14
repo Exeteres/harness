@@ -141,6 +141,84 @@ test("global pagination, event refresh, missed replies on reconnect, search", as
   expect(client.search.results.map(i => i.id)).toEqual(["i1"])
 })
 
+const unavailable = { failure: { error: { type: "rpc.unavailable", message: "RPC is unavailable: workboard" } } }
+
+test("Review recovers late storage and tracking registration without focus, events or manual refresh", async () => {
+  const h = host()
+  const timers: { seconds: number; run: Function }[] = []
+  Object.assign(task, { delay: (seconds: number, run: Function) => timers.push({ seconds, run }) })
+  let storage = 0, reads = 0
+  h.handlers.storageInfo = () => ++storage === 1 ? unavailable : { pluginDataDir: directory, tracking: true }
+  h.handlers.track = () => ++reads === 1 ? unavailable : {
+    rows: [{ tree: { worktreeId: "w", repositoryId: "r", root: "/project", provider: { id: "git", modes: ["all"] } } }],
+    next: "done", more: false, reset: true, complete: true, errors: [],
+  }
+  require("./window.ts").setup(h.ctx)
+  h.render("review")
+  await h.flush()
+  for (let i = 0; i < 2; i++) {
+    const review = h.render("review")
+    expect(review("Reconnect")).toBeUndefined()
+    expect(review("Indexing worktrees · 0%")).toBeUndefined()
+    const timer = timers.shift()!
+    expect(timer.seconds).toBeLessThan(1)
+    timer.run()
+    await h.flush()
+  }
+  expect(reads).toBe(2)
+  expect(h.render("review")(JSON.stringify(["w"]))).toBeDefined()
+  expect(h.render("review")("Indexing worktrees · 0%")).toBeUndefined()
+  expect(timers.at(-1)?.seconds).toBe(20)
+})
+
+test("a failed first snapshot restarts a Review subscription started during list", async () => {
+  const h = host()
+  const timers: Function[] = []
+  Object.assign(task, { delay: (_: number, run: Function) => timers.push(run) })
+  const client = connect(h.ctx, () => {})
+  h.handlers.storageInfo = () => ({ pluginDataDir: directory, tracking: true })
+  const list = h.handlers.list
+  h.handlers.list = () => {
+    client.track("branch")
+    h.handlers.list = list
+    return unavailable
+  }
+  h.handlers.track = () => ({ rows: [], next: "done", more: false, complete: true, reset: true, errors: [] })
+  const received: string[] = []
+  client.reviewChanged.Connect(mode => received.push(mode))
+  await client.sync()
+  const retry = timers[0]
+  await h.flush()
+  expect(received).toEqual([])
+  retry()
+  await h.flush()
+  expect(received).toEqual(["branch"])
+  expect(client.feed.ready).toBe(true)
+})
+
+test("persistent registration errors are visible after a bounded burst and clear on recovery", async () => {
+  const h = host()
+  const timers: Function[] = []
+  Object.assign(task, { delay: (_: number, run: Function) => timers.push(run) })
+  h.handlers.storageInfo = () => unavailable
+  const client = connect(h.ctx, () => {})
+  const tick = async () => { timers.pop()!(); await h.flush() }
+  await client.sync()
+  for (let i = 0; i < 4; i++) await tick()
+  expect(client.feed.error).toContain("rpc.unavailable")
+  h.handlers.storageInfo = () => ({ pluginDataDir: directory, tracking: true })
+  await tick()
+  expect(client.feed.error).toBe("")
+  h.handlers.track = () => unavailable
+  client.track("branch")
+  await h.flush()
+  for (let i = 0; i < 4; i++) await tick()
+  expect(client.feed.reviewError).toContain("rpc.unavailable")
+  h.handlers.track = () => ({ rows: [], next: "done", more: false, complete: true, reset: true, errors: [] })
+  await tick()
+  expect(client.feed.reviewError).toBe("")
+})
+
 test("tracking follows pages, coalesces events and rejects old mode replies before reconnect", async () => {
   const h = host()
   const timers: Function[] = []
@@ -309,6 +387,7 @@ test("review lazily loads a selected file, captures mixed sides, and offers attr
   for (const end of [2, 3, 4]) {
     review()("selectableDiff").onSelect({ selectionSource: "keyboard", segments: [{ row: 1, start: 0, end }] })
     await h.flush()
+    expect(review()("threadComposer").dock).toBe(false)
     expect(review()("threadComposer").editor.focused).toBe(false)
     expect(review()("selectableDiff").key).toBe(key)
     expect(review()("selectableDiff").highlights[0]).toMatchObject({ row: 1, start: 0, end })
@@ -330,7 +409,11 @@ test("review lazily loads a selected file, captures mixed sides, and offers attr
   expect(review()("selectableDiff").highlights[0]).toMatchObject(range[0])
   review()("selectableDiff").onSelect({ segments })
   await h.flush()
-  expect(review()("selectableDiff").rows[2].after).toBeDefined()
+  const selected = review()("selectableDiff")
+  expect(selected.rows[2].after).toBeUndefined()
+  expect(selected.keepVisibleRange).toEqual({ key: selected.highlights[0].group, startRow: 1, endRow: 2, activeRow: 2 })
+  expect(review()("threadComposer").key).toBe(`composer:${selected.keepVisibleRange.key}`)
+  expect(review()("threadComposer", 1)).toBeUndefined()
   previous.onPress()
   expect(review()("threadComposer").editor.focused).toBe(false)
   review()("focus-draft").onPress()
@@ -354,6 +437,7 @@ test("review lazily loads a selected file, captures mixed sides, and offers attr
   expect(review()("threadComposer").renderedText).toBe("explain")
   review()("threadComposer").onDismiss()
   expect(review()("threadComposer")).toBeUndefined()
+  expect(review()("selectableDiff").keepVisibleRange).toBeUndefined()
   const saved = structuredClone(h.values.drafts)
   for (const width of [900, 420]) {
     const panel = h.render("review", width)

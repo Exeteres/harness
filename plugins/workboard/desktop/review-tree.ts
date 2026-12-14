@@ -77,6 +77,7 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
   const preferences = ctx.GetService("Store").Value<{ expandedRoots?: string[]; foldedDirectories?: string[] }>("preferences", {})
   const filter = ctx.CreateEditor("")
   const cache = new Map<string, Entry>()
+  let settled = 0
   let mode: Mode | undefined, selection = "", error = "", version = 0
   let focus: string | undefined
   filter.Changed.Connect(redraw)
@@ -111,7 +112,7 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
         entry.error = String(reason)
       } finally {
         entry.loading = false
-        if (cache.get(worktreeId) === entry) redraw()
+        if (cache.get(worktreeId) === entry) { settled++; redraw() }
       }
     })
   }
@@ -171,6 +172,7 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
     if (mode !== state.mode) { cache.clear(); mode = state.mode }
     const onlineIds = new Set(trees.filter(available).map(t => t.worktreeId))
     for (const id of cache.keys()) if (!onlineIds.has(id)) cache.delete(id)
+    if (![...cache.values()].some(entry => entry.loading)) settled = 0
     if (!state.tracked && tree && comparison?.mode === mode && available(tree)) {
       cache.set(tree.worktreeId, { listing: { comparison, files } })
     }
@@ -320,8 +322,12 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
       error ? ui.text(error, { size: 12, color: "status-danger" }) : null,
       rows.length ? ui.virtualList({ count: rows.length, grow: 1, minH: 0, minW: 0, estimatedRowHeight: 22, version: ++version,
         rowKey: i => rows[i].key, scrollToIndex: scroll < 0 ? undefined : scroll, renderRow })
-        : ui.text(state.emptyMessage ?? (query ? "No worktrees match your filter." : "No worktrees found."), { size: 12, color: "text-weak" }),
+        : state.emptyMessage === "" ? null : ui.text(state.emptyMessage ?? (query ? "No worktrees match your filter." : "No worktrees found."), { size: 12, color: "text-weak" }),
     ])
   }
-  return { render, invalidate }
+  function progress() {
+    const pending = [...cache.values()].filter(entry => entry.loading).length
+    return pending ? { done: settled, total: pending + settled } : undefined
+  }
+  return { render, invalidate, progress }
 }

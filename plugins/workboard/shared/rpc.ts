@@ -6,6 +6,7 @@ import type {
 
 export const rpcId = "workboard"
 export type ReviewRow = { tree: Worktree; comparison?: Comparison; files?: ChangedFile[]; error?: string; removed?: boolean }
+export type ReviewProgress = { stage: "indexing" | "loading"; done: number; total: number }
 export type Events = {
   reviewChanged: { revision: string }
   changed: Change
@@ -41,7 +42,8 @@ export type Methods = {
   describe: ProviderMethods["provider.describe"]
   providers: [Record<string, never>, { providerIds: string[] }]
   track: [{ clientId: string; mode: Mode; after?: string; refresh?: boolean },
-    { rows: ReviewRow[]; next: string; more: boolean; reset: boolean; complete: boolean; errors: ProviderFailure[] }]
+    { rows: ReviewRow[]; next: string; more: boolean; reset: boolean; complete: boolean; errors: ProviderFailure[];
+      progress?: ReviewProgress; remaining?: number }]
   worktrees: ProviderMethods["worktree.list"]
   resolve: ProviderMethods["comparison.resolve"]
   files: ProviderMethods["comparison.files"]

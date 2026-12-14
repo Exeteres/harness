@@ -72,7 +72,7 @@ export function setup(ctx: WindowContext) {
   const selected: Record<Panel, string> = { board: "", review: "" }
   const focusMessage = new Map<string, string>()
   let reference: { issueId: string; messageId: string } | undefined
-  const expandedHistory = new Set<string>()
+  const expandedReviewHistory = new Set<string>()
   let firstIssue: IssueSummary | undefined
   let revealIssue = false
   let feedRevision = 0
@@ -260,7 +260,7 @@ export function setup(ctx: WindowContext) {
     }
     if (errors.has(key)) nodes.push(ui.text(errors.get(key)!, { size: 12, color: "status-danger", wrap: true }))
     nodes.push(ui.threadComposer({
-      ...(panel === "board" && { dock: false }),
+      ...((panel === "board" || inline) && { dock: false }),
       ...sessions.picker(worktreeId, target, pending.has(key), selected => {
         edit(key, { body: editor.Text(), anchor, target: selected, boardOnly: !selected })
         redraw()
@@ -324,7 +324,7 @@ export function setup(ctx: WindowContext) {
         })
       },
     }))
-    return ui.col({ gap: 4, w: "full", ...(inline ? { maxW: 760 } : {}) }, nodes)
+    return ui.col({ gap: 4, w: "full", ...(inline && { minW: 0, shrink: false, raise: true }) }, nodes)
   }
 
   function dispatch(issue: Issue, message: Message) {
@@ -418,6 +418,22 @@ export function setup(ctx: WindowContext) {
     return ui.col({ key: issue.id, fill: "surface-1", radius: 8, px: 12, py: 9, gap: 6 }, nodes)
   }
 
+  function statusEvent(change: Issue["statusHistory"][number]) {
+    const resolved = change.status === "resolved"
+    const opening = change.version === 1
+    const action = resolved ? "resolved" : opening ? "opened" : "reopened"
+    const icon = resolved ? "check" : opening ? "plus" : "outline-rotate-clockwise"
+    const connector = () => ui.col({ w: 1, h: 6, fill: "border-base" }, [])
+    const label = `${actor(change.author)} ${action} this issue · ${i18n.Date(change.createdAt, "dateTime")}`
+    return ui.row({ key: `status:${change.version}`, w: "full", align: "center", gap: 8 }, [
+      ui.col({ align: "center", shrink: false }, [connector(),
+        ui.col({ w: 20, h: 20, radius: 10, align: "center", justify: "center", fill: resolved ? "status-success-bg" : "status-info-bg" }, [
+          ui.icon(icon, { size: 13, color: resolved ? "status-success" : "status-info" }),
+        ]), connector()]),
+      ui.text(label, { grow: 1, minW: 0, size: 12, color: "text-weak", wrap: true, help: provenance(change.author, change.createdAt) }),
+    ])
+  }
+
   function thread(panel: Panel, id: string) {
     const issue = client.threads.get(id)
     const actions = panel === "board" ? [] : [button("Diff", () => { selected[panel] = ""; redraw() })]
@@ -434,11 +450,13 @@ export function setup(ctx: WindowContext) {
     const first = Math.max(0, index)
     const header: UiNode[] = []
     const history = issue.statusHistory || []
-    header.push(ui.text(`${issue.status === "resolved" ? "Resolved" : "Open"} · ${provenance(issue.statusBy, issue.statusAt)}`,
-      { size: 11, color: "text-weak", maxLines: 1, help: issue.id }))
-    if (history.length) {
-      actions.push(button("History", () => { if (!expandedHistory.delete(id)) expandedHistory.add(id); redraw() }))
-      if (expandedHistory.has(id)) for (const change of history) header.push(note(`${change.status} · ${provenance(change.author, change.createdAt)}`))
+    if (panel === "review") {
+      header.push(ui.text(`${issue.status === "resolved" ? "Resolved" : "Open"} · ${provenance(issue.statusBy, issue.statusAt)}`,
+        { size: 11, color: "text-weak", maxLines: 1, help: issue.id }))
+      if (history.length) {
+        actions.push(button("History", () => { if (!expandedReviewHistory.delete(id)) expandedReviewHistory.add(id); redraw() }))
+        if (expandedReviewHistory.has(id)) for (const change of history) header.push(note(`${change.status} · ${provenance(change.author, change.createdAt)}`))
+      }
     }
     if (actions.length) header.unshift(ui.row({ gap: 3 }, actions))
     if (failure) header.push(note(failure))
@@ -459,9 +477,9 @@ export function setup(ctx: WindowContext) {
     if (panel === "review" && first) header.push(ui.col({ maxH: 100, scrollY: true, pad: 5, fill: "bg-weak" }, [
       note(`Selected reply ${first}`), ui.text(messages[first].body, { selectable: true, wrap: true }),
     ]))
-    for (const [index, m] of messages.entries()) {
+    const appendDelivery = (m: Message, index: number) => {
       const delivery = m.delivery
-      if (!delivery || (panel === "review" && delivery.state === "sent" && index !== first)) continue
+      if (!delivery || (panel === "review" && delivery.state === "sent" && index !== first)) return
       const key = `delivery:${m.id}`
       const failure = errors.get(key) || delivery.error
       header.push(note(`${index ? `Reply ${index}` : "Issue"} · ${delivery.state} · ${sessions.label(delivery.target)}${failure ? ` · ${failure}` : ""}`))
@@ -477,15 +495,25 @@ export function setup(ctx: WindowContext) {
       }
     }
     if (panel === "board") {
+      appendDelivery(issue.root, 0)
+      // Version 1 is the root and opening. Each subsequent issue version is either
+      // a status change or the next reply in journal order, even within one millisecond.
+      let next = 0, version = 2
       for (const [i, reply] of issue.replies.entries()) {
-        const actions: UiNode[] = []
-        const rows = message(reply, actions, `Reply ${i + 1}`)
-        header.push(ui.col({ key: reply.id, w: "full", gap: 4, ...(linked === reply.id && { border: "border-focus", borderWidth: 1, radius: 6, pad: 6 }) }, [
-          inlineMessage(`reply:${reply.id}`, rows), ...actions,
-        ]))
+        while (next < history.length && history[next].version <= version) {
+          const change = history[next++]
+          header.push(statusEvent(change))
+          if (change.version > 1) version++
+        }
+        header.push(ui.col({ key: reply.id, w: "full", gap: 4, ...(linked === reply.id && { border: "border-focus", borderWidth: 1, radius: 6, pad: 6 }) },
+          inlineMessage(`reply:${reply.id}`, reply, `Reply ${i + 1}`)))
+        appendDelivery(reply, i + 1)
+        version++
       }
+      while (next < history.length) header.push(statusEvent(history[next++]))
       return replies(id, [...header, composer(panel, id, issue)])
     }
+    messages.forEach(appendDelivery)
     const conversation = messages.flatMap((m, n) => message(m, header, n ? `Reply ${n}` : "Issue"))
     return ui.col({ grow: 1, gap: 6 }, [
       ui.col({ maxH: 150, scrollY: true, gap: 4 }, header),
@@ -509,17 +537,18 @@ export function setup(ctx: WindowContext) {
     return ui.col({ key: `replies:${id}`, w: "full", gap: 12, pad: 12, border: "border-base", borderWidth: 1, corners: [0, 0, 12, 12] }, content)
   }
 
-  function inlineMessage(key: string, messages: UiThreadMessage[]) {
-    const content = { key, w: "full", messages, presentation: "content" } as const
-    return ui.thread(content)
+  function inlineMessage(key: string, item: Message, position?: string) {
+    const actions: UiNode[] = []
+    // One menu per logical message, independent of file hydration and generated reference labels.
+    const content = { key, w: "full", presentation: "content", messages: message(item, actions, position),
+      copyMenu: { text: item.body, createdAt: item.createdAt } } as const
+    return [ui.thread(content), ...actions]
   }
 
   function boardItem(summary: IssueSummary) {
     const id = summary.id
     const expanded = selected.board === id
     const issue = expanded ? client.threads.get(id) || summary : summary
-    const actions: UiNode[] = []
-    const root = message(issue.root, actions)
     const count = issue.replyCount
     const label = count ? `${count} ${count === 1 ? "reply" : "replies"}` : "Reply"
     const toggle = () => {
@@ -530,7 +559,7 @@ export function setup(ctx: WindowContext) {
       run(`load:${id}`, () => client.load(id))
       redraw()
     }
-    const nodes = [inlineMessage(`issue:${id}`, root), ...actions]
+    const nodes = inlineMessage(`issue:${id}`, issue.root)
     if (issue.anchor) nodes.push(ui.text(location(issue.anchor), { size: 12, maxLines: 1, color: "text-weak",
       help: `${issue.anchor.worktreeId} · ${issue.anchor.snapshotId}` }))
     nodes.push(ui.row({ align: "center", gap: 4, wrap: true }, [
@@ -672,7 +701,8 @@ export function setup(ctx: WindowContext) {
         const nodes: UiNode[] = []
         const id = selected[panel]
         nodes.push(panel === "review" ? review.render(id, props.width, props.height) : board(id, props.width))
-        if (client.feed.error) nodes.push(ui.col({ maxH: 90, scrollY: true, fill: "status-warning-bg", pad: 8 }, [note(client.feed.error), button("Reconnect", client.refresh)]))
+        const failure = client.feed.error || (panel === "review" && client.feed.reviewError)
+        if (failure) nodes.push(ui.col({ maxH: 90, scrollY: true, fill: "status-warning-bg", pad: 8 }, [note(failure), button("Reconnect", client.reconnect)]))
         return ui.col({ w: "full", h: "full", gap: 8 }, nodes)
       },
     })

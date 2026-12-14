@@ -77,9 +77,74 @@ const migrations = [
    CREATE TRIGGER queued AFTER INSERT ON deliveries BEGIN
      INSERT INTO invalidations(messageId) VALUES(NEW.messageId);
    END;
-   CREATE TRIGGER delivered AFTER UPDATE ON deliveries BEGIN
-     INSERT INTO invalidations(messageId) VALUES(NEW.messageId);
+    CREATE TRIGGER delivered AFTER UPDATE ON deliveries BEGIN
+      INSERT INTO invalidations(messageId) VALUES(NEW.messageId);
+    END;`,
+  // The old rows have no lifecycle evidence. Preserve the independent delivery journal.
+  `DROP TABLE linkRequests;
+   DROP TRIGGER linked;
+   DROP TRIGGER unlinked;
+   ALTER TABLE links RENAME TO legacyLinks;
+   DELETE FROM invalidations WHERE worktreeId IS NOT NULL;
+   CREATE TABLE observations (
+     ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
+     firstSeen INTEGER NOT NULL,
+     worktreeId TEXT NOT NULL,
+     server TEXT NOT NULL,
+     sessionId TEXT NOT NULL,
+     UNIQUE(worktreeId, server, sessionId)
+   ) STRICT;
+   CREATE INDEX observed_order ON observations(worktreeId, firstSeen, ordinal);
+   CREATE TRIGGER observed AFTER INSERT ON observations BEGIN
+     INSERT INTO invalidations(worktreeId) VALUES(NEW.worktreeId);
+   END;
+   CREATE TRIGGER earlier AFTER UPDATE OF firstSeen ON observations BEGIN
+     INSERT INTO invalidations(worktreeId) VALUES(NEW.worktreeId);
    END;`,
+  `CREATE TABLE attachments (
+     id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL,
+     sha256 TEXT NOT NULL
+   ) STRICT;
+   CREATE TABLE messageAttachments (
+     messageId TEXT NOT NULL REFERENCES changes(messageId),
+     ordinal INTEGER NOT NULL,
+     attachmentId TEXT NOT NULL REFERENCES attachments(id),
+     PRIMARY KEY(messageId, ordinal), UNIQUE(messageId, attachmentId)
+   ) STRICT;`,
+  `CREATE TABLE visits (
+     server TEXT NOT NULL, sessionId TEXT NOT NULL, eventKey TEXT NOT NULL,
+     firstSeen INTEGER NOT NULL, providerId TEXT NOT NULL, repositoryId TEXT NOT NULL,
+     nativeWorktreeId TEXT NOT NULL, worktreeId TEXT NOT NULL,
+     PRIMARY KEY(server, sessionId, eventKey)
+   ) STRICT;`,
+  `CREATE TABLE worktrees (
+     id TEXT PRIMARY KEY, providerId TEXT NOT NULL, repositoryId TEXT NOT NULL, nativeWorktreeId TEXT NOT NULL,
+     metadata TEXT NOT NULL, firstSeenAt INTEGER NOT NULL, lastSeenAt INTEGER NOT NULL,
+     UNIQUE(providerId,repositoryId,nativeWorktreeId)
+   ) STRICT;
+   CREATE TABLE snapshots (
+     issueId TEXT PRIMARY KEY REFERENCES issues(id), capturedContext TEXT NOT NULL,
+     fingerprint TEXT NOT NULL, contentHash TEXT NOT NULL, createdAt INTEGER NOT NULL
+   ) STRICT;
+   ALTER TABLE changes ADD COLUMN parts TEXT;`,
+  `CREATE TABLE pendingVisits (
+     sessionId TEXT NOT NULL, eventKey TEXT NOT NULL, directory TEXT NOT NULL, identity TEXT NOT NULL,
+     firstSeen INTEGER NOT NULL, PRIMARY KEY(sessionId, eventKey)
+   ) STRICT;`,
+  `CREATE TABLE comparisonOwners (token TEXT PRIMARY KEY, binding TEXT) STRICT;`,
+  `CREATE TABLE remaps (
+     seq INTEGER PRIMARY KEY, issueId TEXT NOT NULL REFERENCES issues(id), version INTEGER NOT NULL
+   ) STRICT;
+   CREATE VIEW watermark AS SELECT max(coalesce((SELECT max(seq) FROM changes), 0),
+     coalesce((SELECT max(seq) FROM remaps), 0)) AS seq;
+   CREATE TRIGGER remapped AFTER UPDATE OF worktreeId ON issues WHEN OLD.worktreeId IS NOT NEW.worktreeId BEGIN
+     INSERT INTO remaps SELECT seq + 1, NEW.id, (SELECT max(version) FROM changes WHERE issueId = NEW.id) FROM watermark;
+     INSERT INTO invalidations(worktreeId) VALUES (OLD.worktreeId), (NEW.worktreeId);
+   END;
+   CREATE TRIGGER detached AFTER DELETE ON observations BEGIN
+     INSERT INTO invalidations(worktreeId) VALUES (OLD.worktreeId);
+   END;
+   CREATE INDEX visit_identity ON visits(providerId, repositoryId, nativeWorktreeId);`,
 ]
 
 export function openDatabase(directory: string) {

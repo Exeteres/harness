@@ -22,7 +22,9 @@ test("Rune data path, user RPC, agent tools, remote invalidation and unload", as
   let disposed = 0
   const registration = { dispose: async () => { disposed++ } }
   const context = {
-    location: { project: { canonical: root } },
+    agent: { get: async () => ({ data: { name: "Review Agent" } }) },
+    location: { directory: root, project: { canonical: root } },
+    event: { async *subscribe() {} },
     rpc: { register: async (rpc: any, methods: any) => {
       expect(rpc.id).toBe("workboard")
       expect(rpc.methods.create.input.additionalProperties).toBe(false)
@@ -37,7 +39,7 @@ test("Rune data path, user RPC, agent tools, remote invalidation and unload", as
         changes.push(data.seq)
       } } }
     } },
-    session: { hook: async (_: string, hook: Function) => {
+    session: { list: async () => ({ data: [], cursor: {} }), hook: async (_: string, hook: Function) => {
       const event = { system: [] as { text: string }[] }
       hook(event)
       expect(event.system[0].text).toContain("workboard")
@@ -55,24 +57,38 @@ test("Rune data path, user RPC, agent tools, remote invalidation and unload", as
       expect(existsSync(join(dir, "workboard.sqlite3"))).toBe(true)
       expect(tool.has("claimDelivery")).toBe(false)
       expect(tool.has("reconcileDelivery")).toBe(false)
+      expect(tool.has("observeHistory")).toBe(false)
+      expect(tool.has("uploadAttachment")).toBe(false)
+      expect(tool.has("readAttachment")).toBe(false)
+      expect(tool.has("discard")).toBe(false)
+      expect(tool.has("prepareDiscard")).toBe(false)
       expect(tool.get("create").input.properties.target).toBeUndefined()
       expect(tool.get("reply").input.properties.source).toBeUndefined()
       const issue = await handlers.create({ requestId: "user", body: "root" }, { signal })
       expect(issue.root.author).toEqual({ kind: "user" })
-      const result = await tool.get("reply").execute({ issueId: issue.id, body: "reply", requestId: "agent" }, {
+      const parts = [{ type: "text", text: "re" }, { type: "reference", issueId: issue.id, messageId: issue.root.id }, { type: "text", text: "ply" }]
+      const result = await tool.get("reply").execute({ issueId: issue.id, body: "reply", parts, requestId: "agent" }, {
         signal, sessionID: "ses_origin", messageID: "msg_1", id: "call_1", agent: "reviewer",
       })
+      expect(JSON.parse(result.content).replies[0].parts).toEqual(parts)
       expect(JSON.parse(result.content).replies[0].author).toEqual({
+        name: "Review Agent", agentId: "reviewer",
         kind: "agent", sessionId: "ses_origin", messageId: "msg_1", toolCallId: "call_1", agent: "reviewer",
       })
       const other = createStore(dir)
       const target = { server: "local", sessionId: "ses_origin" }
-      other.link({ requestId: "link", worktreeId: "tree", session: target })
+      other.observeSession("tree", target, Date.now())
       other.create({ requestId: "other", body: "another location", target }, { kind: "user" })
       other.close()
       await remote.promise
       expect(changes).toEqual([1, 2, 3])
       expect(notices).toEqual(["linksChanged", "deliveryChanged"])
+      expect([...tool.keys()].sort()).toEqual(["changes", "create", "diff", "get", "list", "reopen", "reply", "resolve", "worktrees"])
+      const agent = { signal, sessionID: "ses_origin", messageID: "msg_2", id: "call_2", agent: "reviewer" }
+      for (const [name, expectedVersion, status] of [["resolve", 2, "resolved"], ["reopen", 3, "open"]] as const) {
+        const result = await tool.get(name).execute({ issueId: issue.id, requestId: name, expectedVersion }, agent)
+        expect(JSON.parse(result.content).status).toBe(status)
+      }
     } finally {
       await cleanup?.()
     }

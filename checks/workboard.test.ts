@@ -44,7 +44,8 @@ test("packaged server and Rune plugin agree on one board across locations and re
       let client: Client | undefined
       const dispose = await plugin.setup({
         location: { directory, project: { canonical: directory } },
-        session: { hook: async () => ({ dispose: async () => {} }) },
+        event: { async *subscribe() {} },
+        session: { list: async () => ({ data: [], cursor: {} }), hook: async () => ({ dispose: async () => {} }) },
         tool: { transform: async () => ({ dispose: async () => {} }) },
         rpc: {
           register: async (rpc: { id: string }, handlers: Record<string, Function>) => {

@@ -1,3 +1,5 @@
+import type { ActionMethods } from "./actions.ts"
+
 export const modes = ["all", "branch", "working", "staged", "unstaged"] as const
 export type Mode = (typeof modes)[number]
 
@@ -12,10 +14,15 @@ export type ProviderInfo = {
     untrackedFiles?: boolean
     renames?: boolean
     immutableSnapshots?: boolean
+    fileActions?: boolean
   }
 }
-// IDs are opaque and stable across processes. Worktree IDs must be globally unique.
+export type ProviderFailure = { providerId: string; code: string; message: string; retryable: boolean }
+// Host IDs are opaque. Native IDs need only be unique within a provider and repository.
 export type Worktree = {
+  nativeWorktreeId?: string
+  firstSeenAt?: number
+  lastSeenAt?: number
   repositoryId: string
   worktreeId: string
   root: string
@@ -44,9 +51,9 @@ export type ChangedFile = {
 
 // One UTF-8 JSON request on stdin through EOF, one response on stdout.
 // Paths in comparisons are relative to the worktree root.
-export type ProviderMethods = {
-  "provider.describe": [Record<string, never>, ProviderInfo]
-  "worktree.list": [{ directory: string }, { worktrees: Worktree[] }]
+export type ProviderMethods = ActionMethods & {
+  "provider.describe": [{ providerId?: string }, ProviderInfo]
+  "worktree.list": [{ directory?: string; providerId?: string }, { worktrees: Worktree[]; errors?: ProviderFailure[] }]
   "comparison.resolve": [ComparisonInput, Comparison]
   "comparison.files": [{ comparisonId: string }, { files: ChangedFile[] }]
   "comparison.diff": [
@@ -55,11 +62,19 @@ export type ProviderMethods = {
   ]
 }
 export type ProviderMethod = keyof ProviderMethods
+type WireMethods = Omit<ProviderMethods, "provider.describe" | "worktree.list" | "comparison.files" | "comparison.diff"> & {
+  "provider.describe": [Record<string, never>, { name: string; versions: number[];
+    capabilities: Required<Omit<NonNullable<ProviderInfo["capabilities"]>, "fileActions">> & { fileActions?: boolean } }]
+  "worktree.list": [Record<string, never>, { worktrees: { id: string; repositoryId: string; name: string; root: string;
+    branch: string | null; availability: NonNullable<Worktree["availability"]> }[] }]
+  "comparison.files": [{ comparisonId: string }, { files: (ChangedFile & { binary: boolean })[] }]
+  "comparison.diff": [ProviderMethods["comparison.diff"][0], Required<ProviderMethods["comparison.diff"][1]>]
+}
 export type ProviderRequest<K extends ProviderMethod = ProviderMethod> = {
-  [M in K]: { version: 1; id: string; method: M; params: ProviderMethods[M][0] }
+  [M in K]: { version: 1; id: string; method: M; params: WireMethods[M][0] }
 }[K]
 export type ProviderResponse<K extends ProviderMethod = ProviderMethod> = { version: 1; id: string } & (
-  | { result: ProviderMethods[K][1]; error?: never }
-  | { error: { code: string; message: string }; result?: never }
+  | { result: WireMethods[K][1]; error?: never }
+  | { error: { code: string; message: string; retryable: boolean }; result?: never }
 )
-export type Provider = <K extends ProviderMethod>(method: K, params: ProviderMethods[K][0]) => Promise<ProviderMethods[K][1]>
+export type Provider = <K extends ProviderMethod>(method: K, params: WireMethods[K][0]) => Promise<WireMethods[K][1]>

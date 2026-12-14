@@ -8,7 +8,8 @@ export function rpcError(response: ServerResponse, method: Method) {
   const body = response.json?.error ?? response.json
   const code = body?.data?.code || body?.type || `HTTP ${response.status}`
   const detail = body?.message || response.error || `Workboard ${method} failed`
-  return Object.assign(new Error(`${code}: ${detail}`), { code, recovery: body?.data?.recovery })
+  return Object.assign(new Error(`${code}: ${detail}`), { code, recovery: body?.data?.recovery,
+    providerId: body?.data?.providerId, retryable: body?.data?.retryable })
 }
 
 export function conflict(error: unknown, category: "comparison" | "version" | "delivery") {
@@ -21,7 +22,7 @@ export function conflict(error: unknown, category: "comparison" | "version" | "d
 export function connect(ctx: WindowContext, redraw: () => void) {
   const server = ctx.GetService("Server")
   const directory = ctx.GetService("App").PluginDataDir()
-  const feed = { issues: [] as IssueSummary[], loading: false, error: "", ready: false }
+  const feed = { issues: [] as IssueSummary[], loading: false, error: "", ready: false, autoOpen: false, autoOpenDirectory: "" }
   const search = { query: "", results: [] as IssueSummary[], loading: false, error: "" }
   const threads = new Map<string, Issue>()
   const visible = new Map<string, string>()
@@ -34,6 +35,7 @@ export function connect(ctx: WindowContext, redraw: () => void) {
   let backoff = 1
   let searchVersion = 0
   const reconnected = ctx.CreateSignal()
+  const online = ctx.CreateSignal()
 
   async function rpc<K extends Method>(method: K, input: Input<K>): Promise<Output<K>> {
     const response = await server.RpcAsync(id, method, input, local)
@@ -49,12 +51,14 @@ export function connect(ctx: WindowContext, redraw: () => void) {
       feed.ready = false
       throw new Error(`Workboard storage mismatch. Desktop: ${directory}; local server: ${info.pluginDataDir}. Configure both to use the same directory.`)
     }
+    feed.autoOpen = info.autoOpen === true
+    feed.autoOpenDirectory = info.autoOpenDirectory ?? ""
     feed.ready = true
   }
 
   async function call<K extends Method>(method: K, input: Input<K>): Promise<Output<K>> {
     if (!feed.ready) throw new Error(feed.error || "Waiting for the local Workboard server")
-    if (["create", "reply", "setStatus", "link", "unlink", "claimDelivery", "finishDelivery", "reconcileDelivery"].includes(method)) await verify()
+    if (["create", "reply", "setStatus", "claimDelivery", "finishDelivery", "reconcileDelivery", "prepareDiscard", "discard", "uploadAttachment", "observeHistory"].includes(method)) await verify()
     return rpc(method, input)
   }
 
@@ -120,7 +124,7 @@ export function connect(ctx: WindowContext, redraw: () => void) {
     const { issues, watermark } = await list()
     for (const issue of issues) {
       const cached = threads.get(issue.id)
-      if (cached && cached.version < issue.version) await load(issue.id)
+      if (cached && (cached.version < issue.version || cached.worktreeId !== issue.worktreeId)) await load(issue.id)
     }
     feed.issues = issues
     if (search.query) find(search.query)
@@ -143,7 +147,9 @@ export function connect(ctx: WindowContext, redraw: () => void) {
         const restored = revalidate || (!feed.ready && seq >= 0)
         revalidate = false
         await verify()
-        if (seq < 0) await snapshot()
+        const initial = seq < 0
+        if (initial) await snapshot()
+        if (initial || restored) online.Fire()
         if (restored) {
           reconnected.Fire()
           for (const issueId of new Set(visible.values())) await load(issueId)
@@ -186,5 +192,5 @@ export function connect(ctx: WindowContext, redraw: () => void) {
   // Connected follows the active server. Only a local RPC determines readiness.
   server.Connected.Connect(checkLocal)
   ctx.GetService("Servers").Changed.Connect(checkLocal)
-  return { feed, threads, visible, call, load, remember, refresh, sync, search, find, reconnected }
+  return { feed, threads, visible, call, load, remember, refresh, sync, search, find, reconnected, online }
 }

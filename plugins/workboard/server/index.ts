@@ -7,6 +7,7 @@ import { Workboard, agentInputs, inputs } from "./rpc.ts"
 import { createStore } from "./store.ts"
 import { observations } from "./observations.ts"
 import { createRegistry, ProviderError } from "./vcs/index.ts"
+import { reviewCache } from "./review-cache.ts"
 import { recovery, WorkboardError, type Failure } from "./errors.ts"
 
 const descriptions = {
@@ -17,7 +18,7 @@ const descriptions = {
   resolve: "Resolve an issue at its expectedVersion. Use a unique requestId, repeated only on retry.",
   reopen: "Reopen a resolved issue at its expectedVersion. Use a unique requestId, repeated only on retry.",
   changes: "Resolve a worktree comparison and list its changed files. Use comparison.comparisonId for diff.",
-  worktrees: "Discover worktrees from a repository directory and known projects.",
+  worktrees: "Discover worktrees globally, optionally scoped by providerId or seeded with a repository directory.",
   diff: "Read a file patch with the requested context lines from a resolved comparison.",
 }
 
@@ -40,11 +41,13 @@ export default Plugin.define({
     const provider = createRegistry({ ...registryOptions, roots, gitRoots: store.gitRoots, migrate: store.migrate,
       comparisonOwners: store.comparisonOwners })
     const registrations: { dispose(): Promise<void> }[] = []
+    const cache = reviewCache(provider, [...new Set([...provider.providerIds, ...store.savedProviders()])])
     let timer: ReturnType<typeof setInterval> | undefined
     async function cleanup() {
       lifetime.abort()
       clearInterval(timer)
       try {
+        await cache.close()
         await Promise.all(registrations.reverse().map(registration => registration.dispose()))
       } finally {
         store.close()
@@ -53,11 +56,13 @@ export default Plugin.define({
 
     try {
       const observeHistory = observations(ctx, store.visits, provider, lifetime.signal, registryOptions.git)
+      let reviewRevision = "0"
       let after = store.watermark()
       let noticeSeq = store.latestNotice()
       function client(actor: Actor, signal: AbortSignal): Client {
         return {
-          storageInfo: async () => ({ ...store.storageInfo(), ...(autoOpen && { autoOpen }), ...(autoOpenDirectory && { autoOpenDirectory }) }),
+          storageInfo: async () => ({ ...store.storageInfo(), tracking: true, ...(autoOpen && { autoOpen }), ...(autoOpenDirectory && { autoOpenDirectory }) }),
+          track: async input => cache.track(input),
           links: async input => store.links(input),
           observeHistory,
           uploadAttachment: async input => store.uploadAttachment(input),
@@ -83,7 +88,7 @@ export default Plugin.define({
           diff: input => provider("comparison.diff", input, signal),
           inspect: input => provider("file.inspect", input, signal),
           prepareDiscard: input => provider("file.prepareDiscard", input, signal),
-          discard: input => provider("file.discard", input, signal),
+          discard: input => provider("file.discard", input, signal).finally(() => cache.refresh(input.worktreeId)),
         }
       }
 
@@ -126,6 +131,7 @@ export default Plugin.define({
         if (notifying || lifetime.signal.aborted) return
         notifying = true
         try {
+          cache.reconcile()
           while (!lifetime.signal.aborted) {
             const page = store.changes({ after })
             for (const change of page.changes) {
@@ -141,6 +147,11 @@ export default Plugin.define({
             if (notice.worktreeId !== null) await rpc.events.emit("linksChanged", { worktreeId: notice.worktreeId })
             else await rpc.events.emit("deliveryChanged", { issueId: notice.issueId!, messageId: notice.messageId! })
             noticeSeq = notice.seq
+          }
+          const revision = cache.revision()
+          if (reviewRevision !== revision && !lifetime.signal.aborted) {
+            await rpc.events.emit("reviewChanged", { revision })
+            reviewRevision = revision
           }
         } catch (error) {
           if (!lifetime.signal.aborted) console.warn("Workboard change delivery failed", error)

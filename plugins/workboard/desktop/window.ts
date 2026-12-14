@@ -13,6 +13,13 @@ type Submission = CreateIssue | Reply
 type Saved = Draft & { operation?: Submission; edited?: boolean }
 
 const feedBatch = 20
+const feedGap = 8
+const olderHeight = 24
+const feedFrame = { direction: "col", gap: feedGap, scrollY: true, enter: "none", exit: "none", layout: false, instantChanges: true } as const
+
+function creationOrder(a: IssueSummary, b: IssueSummary) {
+  return a.createdAt - b.createdAt || a.number - b.number || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+}
 
 function validStatus(value: unknown): value is Preferences["status"] {
   return value === "open" || value === "resolved" || value === "all"
@@ -66,8 +73,37 @@ export function setup(ctx: WindowContext) {
   const focusMessage = new Map<string, string>()
   let reference: { issueId: string; messageId: string } | undefined
   const expandedHistory = new Set<string>()
-  search.Changed.Connect(query => { visibleIssues = feedBatch; client.find(query) })
-  filter.Changed.Connect(() => { visibleIssues = feedBatch; redraw() })
+  let firstIssue: IssueSummary | undefined
+  let revealIssue = false
+  let feedRevision = 0
+  const feedKey = "board-feed"
+  let following = true
+  let pendingPrepend: { anchor: string; width: number; matches: IssueSummary[]; token: number } | undefined
+  let probeSerial = 0
+  let restoreY: number | undefined
+  function resetFeed(bottom = true) {
+    feedRevision++
+    pendingPrepend = undefined
+    restoreY = undefined
+    following = bottom
+    firstIssue = undefined
+    revealIssue = false
+    layout.ScrollSet(feedKey, 0)
+  }
+  function showAtTop(id: string, messageId?: string) {
+    selected.board = id
+    reference = messageId ? { issueId: id, messageId } : undefined
+    resetFeed(false)
+    revealIssue = true
+  }
+  function collapse() {
+    selected.board = ""
+    reference = undefined
+    revealIssue = false
+    redraw()
+  }
+  search.Changed.Connect(query => { resetFeed(); visibleIssues = feedBatch; collapse(); client.find(query) })
+  filter.Changed.Connect(() => { resetFeed(); visibleIssues = feedBatch; collapse() })
   if (search.Text()) client.find(search.Text())
   prefs.Changed.Connect(redraw)
 
@@ -98,8 +134,8 @@ export function setup(ctx: WindowContext) {
   }
 
   function open(panel: Panel, issue: IssueSummary) {
-    if (panel === "board") reference = undefined
-    selected[panel] = issue.id
+    if (panel === "board") showAtTop(issue.id)
+    else selected.review = issue.id
     if (issue.worktreeId) sessions.observe(issue.worktreeId)
     openPanel(panel)
     run(`load:${issue.id}`, () => client.load(issue.id))
@@ -180,7 +216,11 @@ export function setup(ctx: WindowContext) {
           save(key, { body: "" })
           if (!issue) {
             if (anchor) review.finish(anchor)
-            selected[panel] = result.id
+            if (panel === "board") {
+              selected.board = result.id
+              reference = undefined
+              resetFeed()
+            } else selected.review = result.id
           }
         }
       }
@@ -220,10 +260,11 @@ export function setup(ctx: WindowContext) {
     }
     if (errors.has(key)) nodes.push(ui.text(errors.get(key)!, { size: 12, color: "status-danger", wrap: true }))
     nodes.push(ui.threadComposer({
+      ...(panel === "board" && { dock: false }),
       ...sessions.picker(worktreeId, target, pending.has(key), selected => {
         edit(key, { body: editor.Text(), anchor, target: selected, boardOnly: !selected })
         redraw()
-      }, !!saved?.boardOnly || (!!retry && !saved?.edited && !retry.target)),
+      }, !!saved?.boardOnly || (!!retry && !saved?.edited && !retry.target), panel === "board"),
       attachments: previews,
       onAttachmentsChange: event => {
         if (pending.has(key)) return
@@ -338,10 +379,8 @@ export function setup(ctx: WindowContext) {
         const label = `${position} ↗ ${++ordinal} · ${part.messageId ? "Message" : "Issue"}${target?.number ? ` #${target.number}` : ""}`
         row.text = label
         actions.push(button(label, () => {
-          reference = part.messageId ? { issueId: part.issueId, messageId: part.messageId } : undefined
-          focusMessage.delete(part.issueId)
-          selected.board = part.issueId
-          layout.OpenPanel("board")
+          showAtTop(part.issueId, part.messageId)
+          openPanel("board")
           run(`load:${part.issueId}`, () => client.load(part.issueId))
           redraw()
         }))
@@ -381,13 +420,14 @@ export function setup(ctx: WindowContext) {
 
   function thread(panel: Panel, id: string) {
     const issue = client.threads.get(id)
-    const actions = [button(panel === "board" ? "Feed" : "Diff", () => { selected[panel] = ""; redraw() })]
+    const actions = panel === "board" ? [] : [button("Diff", () => { selected[panel] = ""; redraw() })]
     const failure = errors.get(`load:${id}`) || errors.get(`status:${id}`)
     if (failure) actions.push(button("Reload", () => { errors.delete(`status:${id}`); run(`load:${id}`, () => client.load(id)) }))
-    if (!issue) return ui.col({ gap: 6 }, [...actions, note(failure || "Loading discussion…")])
-    actions.push(status(issue))
-    if (panel === "review") actions.push(button("Board", () => open("board", issue)))
-    else if (issue.anchor) actions.push(button("Review", () => open("review", issue)))
+    if (!issue) {
+      const content = [...actions, note(failure || "Loading discussion…")]
+      return panel === "board" ? replies(id, content) : ui.col({ gap: 6 }, content)
+    }
+    if (panel === "review") actions.push(status(issue), button("Board", () => open("board", issue)))
     const messages = [issue.root, ...issue.replies]
     const linked = panel === "board" && reference?.issueId === id ? reference.messageId : undefined
     const index = messages.findIndex(m => m.id === (linked || focusMessage.get(id)))
@@ -400,11 +440,10 @@ export function setup(ctx: WindowContext) {
       actions.push(button("History", () => { if (!expandedHistory.delete(id)) expandedHistory.add(id); redraw() }))
       if (expandedHistory.has(id)) for (const change of history) header.push(note(`${change.status} · ${provenance(change.author, change.createdAt)}`))
     }
-    header.unshift(ui.row({ gap: 3 }, actions))
+    if (actions.length) header.unshift(ui.row({ gap: 3 }, actions))
     if (failure) header.push(note(failure))
     const anchor = issue.anchor
     if (anchor && panel === "board") {
-      header.push(ui.text(location(anchor), { size: 12, maxLines: 1, color: "text-weak", help: `${anchor.worktreeId} · ${anchor.snapshotId}` }))
       header.push(ui.text(anchor.excerpt, { mono: true, size: 12, selectable: true, maxLines: 2,
         help: [anchor.before, anchor.excerpt, anchor.after].filter(Boolean).join("\n") }))
     }
@@ -412,17 +451,17 @@ export function setup(ctx: WindowContext) {
       note(index < 0 ? "Referenced message unavailable" : index ? `Reply ${index}` : "Issue message"),
       button("Full thread", () => { reference = undefined; redraw() }),
     ]))
-    else if (messages.length > 1) header.push(ui.select({
+    else if (panel === "review" && messages.length > 1) header.push(ui.select({
       value: messages[first].id,
       options: messages.map((m, n) => ({ value: m.id, label: `${n ? `Reply ${n}` : "Full thread"} · ${actor(m.author)} · ${i18n.Date(m.createdAt, "dateTime")}` })),
       onChange: e => { focusMessage.set(id, e.value || ""); redraw() },
     }))
-    if (!linked && first) header.push(ui.col({ maxH: 100, scrollY: true, pad: 5, fill: "bg-weak" }, [
+    if (panel === "review" && first) header.push(ui.col({ maxH: 100, scrollY: true, pad: 5, fill: "bg-weak" }, [
       note(`Selected reply ${first}`), ui.text(messages[first].body, { selectable: true, wrap: true }),
     ]))
     for (const [index, m] of messages.entries()) {
       const delivery = m.delivery
-      if (!delivery || (delivery.state === "sent" && index !== first)) continue
+      if (!delivery || (panel === "review" && delivery.state === "sent" && index !== first)) continue
       const key = `delivery:${m.id}`
       const failure = errors.get(key) || delivery.error
       header.push(note(`${index ? `Reply ${index}` : "Issue"} · ${delivery.state} · ${sessions.label(delivery.target)}${failure ? ` · ${failure}` : ""}`))
@@ -437,10 +476,20 @@ export function setup(ctx: WindowContext) {
         ]))
       }
     }
-    const conversation = messages.flatMap((m, n) => linked && index >= 0 && n !== index ? [] : message(m, header, n ? `Reply ${n}` : "Issue"))
+    if (panel === "board") {
+      for (const [i, reply] of issue.replies.entries()) {
+        const actions: UiNode[] = []
+        const rows = message(reply, actions, `Reply ${i + 1}`)
+        header.push(ui.col({ key: reply.id, w: "full", gap: 4, ...(linked === reply.id && { border: "border-focus", borderWidth: 1, radius: 6, pad: 6 }) }, [
+          inlineMessage(`reply:${reply.id}`, rows), ...actions,
+        ]))
+      }
+      return replies(id, [...header, composer(panel, id, issue)])
+    }
+    const conversation = messages.flatMap((m, n) => message(m, header, n ? `Reply ${n}` : "Issue"))
     return ui.col({ grow: 1, gap: 6 }, [
       ui.col({ maxH: 150, scrollY: true, gap: 4 }, header),
-      ui.thread({ key: `thread:${id}:${linked || "all"}`, grow: 1, messages: conversation }),
+      ui.thread({ key: `thread:${id}:all`, grow: 1, messages: conversation }),
       composer(panel, id, issue),
     ])
   }
@@ -456,16 +505,65 @@ export function setup(ctx: WindowContext) {
     drafts, button, note, sessions,
   })
 
+  function replies(id: string, content: UiNode[]) {
+    return ui.col({ key: `replies:${id}`, w: "full", gap: 12, pad: 12, border: "border-base", borderWidth: 1, corners: [0, 0, 12, 12] }, content)
+  }
+
+  function inlineMessage(key: string, messages: UiThreadMessage[]) {
+    const content = { key, w: "full", messages, presentation: "content" } as const
+    return ui.thread(content)
+  }
+
+  function boardItem(summary: IssueSummary) {
+    const id = summary.id
+    const expanded = selected.board === id
+    const issue = expanded ? client.threads.get(id) || summary : summary
+    const actions: UiNode[] = []
+    const root = message(issue.root, actions)
+    const count = issue.replyCount
+    const label = count ? `${count} ${count === 1 ? "reply" : "replies"}` : "Reply"
+    const toggle = () => {
+      if (expanded) return collapse()
+      reference = undefined
+      selected.board = id
+      revealIssue = false
+      run(`load:${id}`, () => client.load(id))
+      redraw()
+    }
+    const nodes = [inlineMessage(`issue:${id}`, root), ...actions]
+    if (issue.anchor) nodes.push(ui.text(location(issue.anchor), { size: 12, maxLines: 1, color: "text-weak",
+      help: `${issue.anchor.worktreeId} · ${issue.anchor.snapshotId}` }))
+    nodes.push(ui.row({ align: "center", gap: 4, wrap: true }, [
+      ui.text(`#${issue.number} · ${issue.status === "resolved" ? "Resolved" : "Open"}`, {
+        size: 12, color: "text-weak", help: issue.id, grow: 1,
+      }),
+      ...(!expanded && drafts.Get()[id] ? [note("Draft")] : []),
+      button(expanded ? "Collapse" : label, toggle), status(issue),
+      ...(issue.anchor ? [button("Review", () => open("review", issue))] : []),
+    ]))
+    if (!expanded && errors.has(`status:${id}`)) nodes.push(note(errors.get(`status:${id}`)!))
+    return ui.col({ key: id, w: "full", minW: 0, shrink: false }, [
+      ui.col({ w: "full", fill: "surface-1", px: 14, py: 10, gap: 6, corners: expanded ? [12, 12, 0, 0] : [12, 12, 12, 12] }, nodes),
+      ...(expanded ? [thread("board", id)] : []),
+    ])
+  }
+
   function board(id: string, width: number) {
-    const rows = [composer("board", "new"), ui.divider({})]
-    if (id) return ui.col({ grow: 1, gap: 8 }, [...rows, thread("board", id)])
+    const rows: UiNode[] = []
     const current = filter.Get()
     const status = validStatus(current) ? current : "open"
-    const matches = client.search.query ? client.search.results : client.feed.issues
-    const issues = matches.filter(issue => status === "all" || status === issue.status)
-    const field = ui.field({ editor: search, grow: width < 360 ? 0 : 1, placeholder: "Search issues and replies…", label: "Search issues and replies" })
+    const query = client.search.query
+    const matches = query ? client.search.results : client.feed.issues
+    // list() has drained every cursor. Sort a Board-only copy, independent of server activity order.
+    const issues = matches.filter(issue => issue.id === id || status === "all" || status === issue.status)
+    if (id && !issues.some(issue => issue.id === id)) {
+      const active = client.threads.get(id)
+      if (active) issues.push(active)
+    }
+    issues.sort(creationOrder)
+    const field = ui.field({ editor: search, ...(width < 360 ? { w: "full" as const } : { grow: 1 }), placeholder: "Search issues and replies…", label: "Search issues and replies" })
     if (width < 360) rows.push(field)
-    rows.push(ui.row({ gap: 6, align: "center" }, [
+    rows.push(ui.row({ w: "full", gap: 6, align: "center" }, [
       ...(width < 360 ? [] : [field]),
       ui.select({ value: status, grow: width < 360 ? 1 : 0, label: "Issue status", options: ["open", "resolved", "all"].map(value => ({ value, label: value[0].toUpperCase() + value.slice(1) })),
         onChange: e => { if (validStatus(e.value)) filter.Set(e.value) } }),
@@ -473,16 +571,82 @@ export function setup(ctx: WindowContext) {
     ]))
     if (client.search.error) rows.push(ui.text(client.search.error, { color: "status-danger", wrap: true }))
     else if (client.search.loading) rows.push(note("Searching…"))
-    else if (issues.length) {
+    let probe: UiNode | undefined
+    if (issues.length || id) {
       // Deferred virtual rows run outside Rune's plugin render, where ui.thread is unavailable.
-      const cards = issues.slice(0, visibleIssues).map(issue => card("board", issue))
-      if (issues.length > visibleIssues) cards.push(button("Show more issues", () => { visibleIssues += feedBatch; redraw() }))
-      rows.push(ui.col({ key: `feed:${status}:${client.search.query}`, grow: 1, minH: 0, scrollY: true, gap: 8 }, cards))
-    } else rows.push(ui.col({ grow: 1, align: "center", justify: "center", gap: 6 }, [
-      ui.icon("board", { size: 22, color: "icon-weak" }),
-      note(!client.feed.ready ? (client.feed.error ? "Issues unavailable" : "Loading issues…") : client.search.query ? "No matching issues" : status === "all" ? "No issues yet" : `No ${status} issues`),
-    ]))
-    return ui.col({ grow: 1, gap: 8 }, rows)
+      const active = id ? issues.findIndex(issue => issue.id === id) : -1
+      let start = Math.max(0, issues.length - visibleIssues)
+      // Appending must not evict the top card from under a reader or an open reply editor.
+      const first = firstIssue
+      if (first && !following) {
+        const index = issues.findIndex(issue => creationOrder(issue, first) >= 0)
+        if (index >= 0) start = index
+      }
+      if (active >= 0) start = revealIssue ? active : Math.min(start, active)
+      firstIssue = issues[start]
+      const cards = issues.slice(start).map(boardItem)
+      if (id && active < 0) cards.unshift(button("Collapse", collapse), thread("board", id))
+      const revision = feedRevision
+      // Read inside render so a remount cannot reuse a panel cached before the last scroll.
+      const savedY = layout.ScrollGet(feedKey) ?? 0
+      const anchor = issues[start]?.id
+      const currentPage = () => revision === feedRevision && firstIssue?.id === anchor && filter.Get() === current &&
+        client.search.query === query && (query ? client.search.results : client.feed.issues) === matches
+      if (!start || pendingPrepend?.anchor !== anchor) pendingPrepend = undefined
+      if (start > 0) cards.unshift(ui.button({ key: `older:${anchor}`, text: "Show older issues",
+        variant: "ghost-muted", size: "small", h: olderHeight, shrink: false,
+        onPress() {
+          if (!currentPage() || pendingPrepend) return
+          pendingPrepend = { anchor, width, matches, token: ++probeSerial }
+          redraw()
+        },
+      }))
+      if (pendingPrepend) {
+        // Measure only the incoming siblings at the feed's actual width. The expanded
+        // issue and its editor stay in the visible slice, never in the probe.
+        if (pendingPrepend.width !== width || pendingPrepend.matches !== matches)
+          pendingPrepend = { anchor, width, matches, token: ++probeSerial }
+        const request = pendingPrepend
+        const next = Math.max(0, start - feedBatch)
+        probe = ui.frame({ ...feedFrame, key: `board-measure:${request.token}`, pin: { left: 0, right: 0, top: 0 },
+          h: 1, opacity: 0, clip: true,
+          onScroll({ maxY }) {
+            if (request !== pendingPrepend || !currentPage() || typeof maxY !== "number" || !Number.isFinite(maxY) || maxY <= 0) return
+            const inserted = maxY + 1 + feedGap - (next === 0 ? olderHeight + feedGap : 0)
+            restoreY = (layout.ScrollGet(feedKey) ?? savedY) + inserted
+            pendingPrepend = undefined
+            following = false
+            firstIssue = issues[next]
+            visibleIssues = issues.length - next
+            revealIssue = false
+            feedRevision++
+            redraw()
+          },
+        }, issues.slice(next, start).map(boardItem))
+      }
+      rows.push(ui.frame({ ...feedFrame, key: `${feedKey}:${revision}`, w: "full", grow: 1, minH: 0,
+        stickBottom: true, initialScrollY: restoreY ?? (following ? undefined : savedY),
+        onScroll({ y, maxY }) {
+          // Ignore retired views and the empty first layout, but keep a real scroll back to the top.
+          if (revision !== feedRevision || typeof y !== "number" || !Number.isFinite(y) || y < 0) return
+          if (y === 0 && !maxY) return
+          restoreY = undefined
+          following = typeof maxY === "number" && y >= maxY
+          layout.ScrollSet(feedKey, y)
+        },
+      }, cards))
+    } else {
+      pendingPrepend = undefined
+      rows.push(ui.col({ grow: 1, align: "center", justify: "center", gap: 6 }, client.search.loading || client.search.error ? [] : [
+        ui.icon("board", { size: 22, color: "icon-weak" }),
+        note(!client.feed.ready ? (client.feed.error ? "Issues unavailable" : "Loading issues…") : client.search.query ? "No matching issues" : status === "all" ? "No issues yet" : `No ${status} issues`),
+      ]))
+    }
+    rows.push(ui.col({ key: "board-send", w: "full", shrink: false, raise: true }, [composer("board", "new")]))
+    if (probe) rows.push(probe)
+    return ui.col({ grow: 1, minH: 0, align: "center", px: width < 420 ? 8 : 16, py: 12 }, [
+      ui.col({ w: "full", maxW: 760, minH: 0, grow: 1, gap: 12 }, rows),
+    ])
   }
 
   function register(panel: Panel, title: string) {
@@ -509,7 +673,7 @@ export function setup(ctx: WindowContext) {
         const id = selected[panel]
         nodes.push(panel === "review" ? review.render(id, props.width, props.height) : board(id, props.width))
         if (client.feed.error) nodes.push(ui.col({ maxH: 90, scrollY: true, fill: "status-warning-bg", pad: 8 }, [note(client.feed.error), button("Reconnect", client.refresh)]))
-        return ui.col({ w: "full", h: "full", pad: panel === "review" ? 0 : 10, gap: 8 }, nodes)
+        return ui.col({ w: "full", h: "full", gap: 8 }, nodes)
       },
     })
   }
@@ -525,5 +689,8 @@ export function setup(ctx: WindowContext) {
     openPanel("review", session.id)
   }
   service.RoutedChanged.Connect(autoOpen)
-  client.online.Connect(() => autoOpen(service.Routed()))
+  client.online.Connect(() => {
+    if (client.feed.tracking) review.start()
+    autoOpen(service.Routed())
+  })
 }

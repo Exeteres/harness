@@ -1,10 +1,13 @@
 import type { ChangedFile, Comparison, Mode, Worktree } from "../shared/provider.ts"
 import type { IssueSummary } from "../shared/types.ts"
+import type { ReviewRow } from "../shared/rpc.ts"
 import { fileTree, type FileNode } from "../review/file-tree.ts"
-import type { connect } from "./client.ts"
+import { conflict, type connect } from "./client.ts"
 
 export type ReviewTreeState = {
+  tracked?: ReadonlyMap<string, ReviewRow>
   compact?: boolean
+  emptyMessage?: string
   trees: Worktree[]
   mode: Mode
   tree?: Worktree
@@ -91,11 +94,19 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
     // A mode change, refresh, or newer selection retires this exact request.
     task.defer(async () => {
       try {
-        if (cache.get(worktreeId) !== entry) return
-        const comparison = await client.call("resolve", { worktreeId, repositoryId, mode })
-        if (cache.get(worktreeId) !== entry) return
-        const { files } = await client.call("files", { comparisonId: comparison.comparisonId })
-        entry.listing = { comparison, files }
+        // A checkout can change between resolve and files. Only retry an
+        // unpublished listing, once, while this request still owns the root.
+        for (let attempt = 0; cache.get(worktreeId) === entry; attempt++) {
+          const comparison = await client.call("resolve", { worktreeId, repositoryId, mode })
+          if (cache.get(worktreeId) !== entry) return
+          try {
+            const { files } = await client.call("files", { comparisonId: comparison.comparisonId })
+            if (cache.get(worktreeId) === entry) entry.listing = { comparison, files }
+            return
+          } catch (reason) {
+            if (attempt || !conflict(reason, "comparison")) throw reason
+          }
+        }
       } catch (reason) {
         entry.error = String(reason)
       } finally {
@@ -160,7 +171,7 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
     if (mode !== state.mode) { cache.clear(); mode = state.mode }
     const onlineIds = new Set(trees.filter(available).map(t => t.worktreeId))
     for (const id of cache.keys()) if (!onlineIds.has(id)) cache.delete(id)
-    if (tree && comparison?.mode === mode && available(tree)) {
+    if (!state.tracked && tree && comparison?.mode === mode && available(tree)) {
       cache.set(tree.worktreeId, { listing: { comparison, files } })
     }
     const active = tree && file ? key(tree.worktreeId, "file", file.path) : ""
@@ -187,8 +198,14 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
       const id = root.worktreeId
       const online = available(root)
       const supported = !root.provider || root.provider.modes.includes(state.mode)
-      if (expanded.has(id) && online && supported && !cache.has(id) && client.feed.ready) load(root, state.mode)
-      const entry = cache.get(id), listing = entry?.listing
+      if (!state.tracked && expanded.has(id) && online && supported && !cache.has(id) && client.feed.ready) load(root, state.mode)
+      const warm = state.tracked?.get(id)
+      const entry: Entry | undefined = state.tracked ? {
+        error: warm?.error, loading: !warm?.files,
+        listing: online && supported && warm?.comparison?.mode === mode && warm.files
+          ? { comparison: warm.comparison, files: warm.files } : undefined,
+      } : cache.get(id)
+      const listing = entry?.listing
       const changes = new Map(listing?.files.map(change => [change.path, change]))
       const notes = new Map(discussions.get(id))
       for (const change of changes.values()) {
@@ -210,7 +227,8 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
       const status = !online ? "Worktree unavailable" : !supported ? `Mode unavailable: ${state.mode}` : entry?.error ||
         (entry?.loading ? "Loading…" : listing && !paths.length ? "No changes" : "")
       if (status) rows.push({ key: key(id, "status"), depth: 1, title: entry?.error ? `Retry · ${status}` : status,
-        help: status, color: entry?.error ? "status-danger" : "text-weak", press: entry?.error ? () => invalidate(id) : undefined })
+        help: status, color: entry?.error ? "status-danger" : "text-weak",
+        press: entry?.error ? () => state.tracked ? client.track(state.mode, true) : invalidate(id) : undefined })
 
       function visit(nodes: FileNode[], depth: number): Color | undefined {
         let color: Color | undefined
@@ -288,19 +306,21 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
       }
       if (badge) parts.push(ui.text(badge[0], { color: badge[1], size: 11, minW: compact ? 10 : 12, ml: compact ? 2 : 5, textAlign: "center" }))
       const indent = compact ? Math.min(row.depth * 8, 24) : (row.expanded === undefined ? 24 : 8) + row.depth * 8
-      return ui.frame({ key: row.key, enter: "none", exit: "none", layout: false, h: 22, w: "full", minW: 0, clip: true, pl: indent,
+      return ui.frame({ key: row.key, instantChanges: true, enter: "none", exit: "none", layout: false, h: 22, w: "full", minW: 0, clip: true, pl: indent,
         pr: compact ? 2 : 8, direction: "row", align: "center", role: row.press ? "button" : "status", label: row.help, help: row.help,
         hover: "surface-hover", hoverTransition: "instant", fill: row.selected ? "surface-selected" : undefined, selected: row.selected,
         focusable: !!row.press, onPress: row.press, onContextMenu: row.menu,
         keys: ["ArrowUp", "ArrowDown", "ArrowRight", "ArrowLeft", "Home", "End", "ContextMenu", "shift+F10"], onKey: e => navigate(index, e.keyName) }, parts)
     }
     const scroll = rows.findIndex(row => row.key === focus)
+    // Only explicit navigation should scroll the tree, not inventory updates.
+    if (scroll >= 0) focus = undefined
     return ui.col({ grow: 1, minH: 0, minW: 0, gap: 5, role: "region", label: "Worktrees and changed files" }, [
       ui.field({ editor: filter, minW: 0, w: "full", placeholder: "Filter tree…", label: "Filter worktrees and files", clearable: true }),
       error ? ui.text(error, { size: 12, color: "status-danger" }) : null,
       rows.length ? ui.virtualList({ count: rows.length, grow: 1, minH: 0, minW: 0, estimatedRowHeight: 22, version: ++version,
         rowKey: i => rows[i].key, scrollToIndex: scroll < 0 ? undefined : scroll, renderRow })
-        : ui.text(query ? "No worktrees match your filter." : "No worktrees found.", { size: 12, color: "text-weak" }),
+        : ui.text(state.emptyMessage ?? (query ? "No worktrees match your filter." : "No worktrees found."), { size: 12, color: "text-weak" }),
     ])
   }
   return { render, invalidate }

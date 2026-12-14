@@ -90,6 +90,31 @@ one snapshot. Serve that snapshot or return `COMPARISON_STALE` if expired or
 unavailable. Never reuse an ID to return changed content. `immutableSnapshots`
 indicates that snapshots remain readable after edits.
 
+## Background comparisons
+
+The host tracks available checkouts for each active comparison mode, including
+collapsed roots. `comparison.resolve` acts as a content-sensitive check: return
+the same `snapshotId` while the endpoints and file contents are unchanged.
+Unavailable checkouts remain visible but receive no comparison requests.
+
+Advertise `capabilities.comparisonLoad: true` to load files and unified patches
+in one paginated operation. Otherwise the host uses `comparison.files` and
+`comparison.diff` with bounded concurrency.
+
+- `comparison.load` takes `{repositoryId,worktreeId,mode,context:4,cursor?}`.
+  The first request omits `cursor`. Return `{comparison,files,diffs,nextCursor}`.
+- `comparison` is the complete `comparison.resolve` result, identical on every
+  page. `files` contains up to 64 entries in the `comparison.files` format.
+  Each entry has one corresponding `{path,format:"unified",patch,binary,truncated}`
+  in `diffs`, in the same order. Return an empty patch for binary content.
+  Mark oversized patches truncated. The host derives the initial three lines
+  of context from the four-line patch and requests wider context on demand.
+- `nextCursor` is null at the end. Otherwise return a nonempty page and a new
+  opaque cursor bound to this checkout, mode, context and snapshot. Repeat the
+  request with the cursor and identical target fields. If the snapshot expires,
+  return retryable `COMPARISON_STALE`; the host discards partial results and
+  restarts from the first page.
+
 ## Optional file actions
 
 Advertise `capabilities.fileActions: true` to enable file actions. Each request
@@ -112,9 +137,12 @@ checkout identity checks. The desktop uses these methods through Workboard:
 `review.git.repositories` adds absolute paths to Git discovery alongside session
 directories. Set `review.git.enable = false` for an external-only configuration.
 Keep one registry instance for discovery and comparisons. Git uses the native
-worktree administrative directory identity and tracks the latest 512 distinct
-comparison IDs in memory. An expired ID or a changed snapshot requires a new
-resolve. Temporary indexes and object stores isolate working tree snapshots.
+worktree administrative directory identity. The latest 512 foreground Git
+comparisons are independent of active tracked handles. Tracking freezes a pair
+of trees once per scan, batches patches and shares a 64 MiB patch cache across
+providers. An evicted patch is read from the same comparison or returns
+`COMPARISON_STALE`. Temporary indexes and object stores isolate working tree
+snapshots; the private index retains a conservative timestamp for same-size edits.
 
 | Mode | From | To |
 | --- | --- | --- |

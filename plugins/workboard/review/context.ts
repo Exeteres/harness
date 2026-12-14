@@ -102,7 +102,30 @@ export function contextView(base: string, expanded: string, settings: Expansions
   }
   if (cursor !== changes.length) return stale
 
-  const output = initial.preamble, hunks: ContextHunk[] = []
+  return render(initial.preamble, groups)
+}
+
+// A four-line probe can join changes that have separate three-line hunks.
+export function initialPatch(probe: string) {
+  const { chunks, preamble, valid } = parse(probe)
+  if (!valid || !chunks.length) return probe
+  const groups: Window[] = []
+  for (const chunk of chunks) {
+    for (const [i, row] of chunk.rows.entries()) {
+      if (!changed(row)) continue
+      const start = Math.max(0, i - 3), end = Math.min(chunk.rows.length - 1, i + 3)
+      const previous = groups.at(-1)
+      if (previous?.chunk === chunk && start <= previous.end + 1) {
+        previous.last = i
+        previous.end = end
+      } else groups.push({ chunk, start, end, first: i, last: i, belowKey: sourceKey(row) })
+    }
+  }
+  return render(preamble, groups).diff + (probe.endsWith("\n") ? "\n" : "")
+}
+
+function render(output: string[], groups: Window[]) {
+  const hunks: ContextHunk[] = []
   for (const { chunk, start, end, first, last, belowKey } of groups) {
     const body = chunk.rows.slice(start, end + 1)
     const oldCount = body.filter(row => row.kind !== "add").length

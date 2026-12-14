@@ -2,6 +2,8 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { lines, type Target } from "../review/index.ts"
 import { locateAnchor, selectionAnchor } from "./selection.ts"
 import type { IssueSummary } from "../shared/types.ts"
+import type { Output, ReviewRow } from "../shared/rpc.ts"
+import type { Mode } from "../shared/provider.ts"
 import type { reviewPanel } from "./review.ts"
 
 const target: Target = { providerId: "east", repositoryId: "repo-a", worktreeId: "east:a:1", mode: "branch",
@@ -47,7 +49,10 @@ function fixture(actions = false, patch?: (context: number) => string | Promise<
       ...(actions || patch ? { capabilities: { fileActions: actions, contextExpansion: !!patch } } : {}) } }))
   const changes = [{ path: target.path, status: "modified" }]
   const refresh = mock(() => {})
-  const client = { feed: { ready: true, issues }, refresh, async call(method: string, input: any) {
+  const track = mock((_mode: Mode, _refresh?: boolean) => {})
+  let notify: (mode: Mode, page: Output<"track">) => void
+  const client = { feed: { ready: true, issues, tracking: false }, refresh, track,
+    reviewChanged: { Connect(fn: typeof notify) { notify = fn } }, async call(method: string, input: any): Promise<any> {
     calls.push({ method, input })
     switch (method) {
       case "providers": return { providerIds: ["east", "west", "broken"] }
@@ -94,8 +99,278 @@ function fixture(actions = false, patch?: (context: number) => string | Promise<
     row("file", target.path).onPress()
     await flush()
   }
-  return { panel, calls, open, flush, row, find, nodesFor, focus, store, issues, changes, redraw, refresh, trees, reveal: controls.open, next: () => jobs.shift()!, filter: (s: string) => { filter = s }, fail: () => { fail = true } }
+  const emit = (rows: ReviewRow[], page: Partial<Output<"track">> = {}, mode: Mode = "all") =>
+    notify(mode, { rows, next: "cursor", reset: false, complete: true, more: false, errors: [], ...page })
+  return { panel, client, calls, open, flush, row, find, nodesFor, focus, store, issues, changes, redraw, refresh, trees, controls, emit, reveal: controls.open, next: () => jobs.shift()!, filter: (s: string) => { filter = s }, fail: () => { fail = true } }
 }
+
+function tracking() {
+  const h = fixture()
+  h.client.feed.tracking = true
+  h.issues.length = 0
+  const warm = (id: string, index = 0, mode: Mode = "all"): ReviewRow => ({
+    tree: { ...h.trees[index], provider: { id: h.trees[index].provider.id, name: "Custom", modes: ["all", "branch", "working", "staged", "unstaged"] } },
+    comparison: { mode, snapshotId: id, comparisonId: id, baseRevision: null, headRevision: null },
+    files: [{ path: target.path, status: "modified" }],
+  })
+  h.panel.start()
+  h.emit([warm("one")], { reset: true })
+  async function pick() {
+    h.row().onPress()
+    h.row("file", target.path).onPress()
+    await h.flush()
+  }
+  return { ...h, warm, pick }
+}
+
+test("warm closed roots are searchable without discovery or row reads; resets span pages and offline discussions survive", async () => {
+  const h = tracking()
+  expect(h.client.track).toHaveBeenCalledTimes(1)
+  h.filter("a.ts")
+  expect(h.row("file", target.path)).toBeDefined()
+  h.filter("")
+  expect(h.row("file", target.path)).toBeUndefined()
+  h.emit([h.warm("west", 1)], { reset: true, more: true })
+  expect(h.row()).toBeDefined()
+  h.emit([], { complete: false })
+  expect(h.row()).toBeDefined()
+  h.emit([])
+  expect(h.row()).toBeUndefined()
+  const back = h.warm("back")
+  h.emit([back])
+  h.row().onPress()
+  h.issues.push({ id: "saved", root: { body: "question" }, status: "open", anchor: { ...target, before: "a", after: "b", excerpt: "x", side: "old", startLine: 1, endLine: 1 } })
+  h.emit([{ ...back, tree: { ...back.tree, availability: "unavailable" } }])
+  expect(h.row("file", target.path).help).toContain("Saved review")
+  h.emit([{ tree: back.tree, removed: true }])
+  expect(h.row("file", target.path).help).toContain("Saved review")
+  h.emit([back])
+  expect(h.row("file", target.path).help).toContain("modified")
+  await h.flush()
+  expect(h.calls).toEqual([])
+})
+
+test("tracked edits keep the native inspector mounted, reject superseded reads and leave the tree scroll alone", async () => {
+  const h = tracking()
+  await h.pick()
+  const key = h.find("selectableDiff").key
+  const waiting = Promise.withResolvers<{ patch: string }>()
+  const reads: string[] = []
+  h.client.call = async (method, { comparisonId }) => {
+    expect(method).toBe("diff")
+    reads.push(comparisonId)
+    return comparisonId === "two" ? waiting.promise : { patch: `@@ -1 +1 @@\n-x\n+${comparisonId}` }
+  }
+  h.emit([h.warm("two")])
+  const pending = h.next()()
+  expect(h.find("selectableDiff").rows[2].text).toBe("y")
+  expect(h.find("virtualList").scrollToIndex).toBeUndefined()
+  h.emit([h.warm("three")])
+  await h.flush()
+  waiting.resolve({ patch: "@@ -1 +1 @@\n-x\n+late" })
+  await pending
+  h.emit([h.warm("other", 1)])
+  await h.flush()
+  h.redraw.mockClear()
+  h.emit([])
+  expect(h.redraw).not.toHaveBeenCalled()
+  expect(h.find("selectableDiff").key).toBe(key)
+  expect(h.find("selectableDiff").rows[2].text).toBe("three")
+  expect(reads).toEqual(["two", "three"])
+  h.find("mode:working").onPress()
+  h.emit([h.warm("late")])
+  expect(h.row("file", target.path)).toBeUndefined()
+  h.emit([h.warm("working", 0, "working")], { reset: true }, "working")
+  expect(h.row("file", target.path)).toBeDefined()
+  expect(h.client.track).toHaveBeenLastCalledWith("working")
+})
+
+test("editing or unmounting during a draft keeps its exact editor key, source snapshot and selected rows", async () => {
+  const h = tracking()
+  const compose = mock((key: string, anchor: Target) => ({ type: "text", props: "composer" }))
+  Object.assign(h.controls, { composer: compose })
+  await h.pick()
+  h.find("selectableDiff").onSelect({ segments: [{ row: 2, start: 0, end: 1 }] })
+  const before = h.find("selectableDiff")
+  const [key, anchor] = compose.mock.calls.at(-1)!
+  const saved = { [key]: { anchor, body: "keep", files: [{ id: "photo" }], operation: { requestId: "frozen" } } }
+  Object.assign(h.controls.drafts, { Get: () => saved, Set: () => { throw Error("unexpected draft rewrite") } })
+  h.client.call = async () => ({ patch: "@@ -1 +1 @@\n-x\n+changed" })
+  h.emit([h.warm("edit")])
+  await h.flush()
+  expect(h.nodesFor().some(n => String(n.props).startsWith("Stale ·"))).toBe(true)
+  h.emit([{ tree: h.warm("edit").tree, removed: true }])
+  expect(h.find("selectableDiff").rows).toEqual(before.rows)
+  expect(h.find("selectableDiff").highlights).toEqual(before.highlights)
+  expect(compose.mock.calls.at(-1)![0]).toBe(key)
+  expect(compose.mock.calls.at(-1)![1]).toBe(anchor)
+  expect(anchor.snapshotId).toBe("one")
+  expect(saved[key]).toMatchObject({ body: "keep", files: [{ id: "photo" }], operation: { requestId: "frozen" } })
+})
+
+test("tracked discussion keeps its original source on conflict and newer navigation wins over late patches", async () => {
+  const h = tracking()
+  const anchor = selectionAnchor({ ...target, mode: "all", snapshotId: "one" }, lines("@@ -1 +1 @@\n-x\n+y"), [
+    { row: 2, start: 0, end: 1 },
+  ])!
+  h.reveal({ id: "question", anchor } as IssueSummary)
+  await h.flush()
+  const original = h.find("selectableDiff")
+  const pending = Promise.withResolvers<{ patch: string }>()
+  h.client.call = async (_, { comparisonId }) => comparisonId === "late" ? pending.promise :
+    { patch: `@@ -1 +1 @@\n-x\n+${comparisonId}` }
+  h.emit([h.warm("edited")])
+  await h.flush()
+  expect(h.find("discussion:question")).toBeDefined()
+  expect(h.find("selectableDiff").revealKey).toBe(original.revealKey)
+  expect(h.find("selectableDiff").rows).toEqual(original.rows)
+  expect(h.find("reply-context:question")).toBeDefined()
+  h.emit([h.warm("late"), h.warm("west", 1)])
+  const late = h.next()()
+  h.find(JSON.stringify(["west:a:1"])).onPress()
+  h.find(JSON.stringify(["west:a:1", "file", target.path])).onPress()
+  await h.flush()
+  pending.resolve({ patch: "@@ -1 +1 @@\n-x\n+late" })
+  await late
+  expect(h.find("selectableDiff").rows[2].text).toBe("west")
+  expect(h.find("reply-context:question")).toBeUndefined()
+})
+
+test("an explicit removal retires a patch in flight before the last page, even if the root remounts", async () => {
+  const h = tracking()
+  await h.pick()
+  const pending = Promise.withResolvers<{ patch: string }>()
+  h.client.call = async (_, { comparisonId }) => comparisonId === "old" ? pending.promise :
+    { patch: "@@ -1 +1 @@\n-x\n+remounted" }
+  h.emit([h.warm("old")])
+  const late = h.next()()
+  h.emit([{ tree: h.warm("old").tree, removed: true }], { more: true })
+  pending.resolve({ patch: "@@ -1 +1 @@\n-x\n+obsolete" })
+  await late
+  expect(h.find("selectableDiff").rows[2].text).toBe("y")
+  expect(h.row()).toBeUndefined()
+  h.emit([h.warm("new")])
+  await h.flush()
+  expect(h.find("selectableDiff").rows[2].text).toBe("remounted")
+  expect(h.row("file", target.path).selected).toBe(true)
+})
+
+test("Refresh retains the live selection and expansion, and empty heartbeats never trigger new reads", async () => {
+  const h = tracking()
+  await h.pick()
+  const first = h.find("selectableDiff")
+  h.nodesFor().find(n => n.props?.label === "Refresh").props.onPress()
+  expect(h.client.track).toHaveBeenLastCalledWith("all", true)
+  h.emit([], { reset: true, complete: false })
+  expect(h.row("file", target.path).selected).toBe(true)
+  expect(h.find("selectableDiff").rows).toEqual(first.rows)
+  h.emit([h.warm("one")])
+  h.emit([])
+  await h.flush()
+  expect(h.calls.map(c => c.method)).toEqual(["diff"])
+})
+
+test("startup waits for the feed, provider enumeration and the last empty root response", async () => {
+  const h = fixture()
+  h.issues.length = 0
+  h.client.feed.ready = false
+  h.client.call = async method => method === "providers" ? { providerIds: ["east", "west"] } : { worktrees: [] }
+  h.panel.start()
+  function pending() {
+    expect(h.find("No worktrees found.")).toBeUndefined()
+    expect(h.find("Loading worktrees…")).toBeDefined()
+    expect(h.find("0 worktrees")).toBeUndefined()
+    expect(h.find("Select a file to review")).toBeUndefined()
+    expect(h.find("mode:unstaged").disabled).toBe(true)
+  }
+  pending()
+  h.client.feed.ready = true
+  h.panel.start()
+  pending()
+  for (let i = 0; i < 3; i++) { await h.next()(); pending() }
+  await h.flush()
+  expect(h.find("No worktrees found.")).toBeDefined()
+  expect(h.find("0 worktrees")).toBeDefined()
+})
+
+test("failed discovery is not empty and late enumeration cannot finish a newer refresh", async () => {
+  const h = fixture()
+  h.issues.length = 0
+  const old = Promise.withResolvers<{ providerIds: string[] }>()
+  h.client.call = async () => old.promise
+  h.panel.start()
+  await h.next()()
+  const first = h.next()()
+  h.nodesFor().find(n => n.props?.label === "Refresh").props.onPress()
+  old.resolve({ providerIds: [] })
+  await first
+  expect(h.find("Loading worktrees…")).toBeDefined()
+  h.client.call = async () => { throw new Error("offline") }
+  await h.flush()
+  expect(h.find("Loading worktrees…")).toBeUndefined()
+  expect(h.find("No worktrees found.")).toBeUndefined()
+  expect(h.find("Error: offline")).toBeDefined()
+})
+
+test("Uncommitted retries an expired initial listing once and ignores a late staged listing", async () => {
+  const h = fixture()
+  h.trees[0].provider.modes.push("working", "unstaged")
+  h.issues.length = 0
+  await h.open()
+  const staged = Promise.withResolvers<{ files: typeof h.changes }>()
+  const both = ["src/cache.ts", "src/config.ts"].map(path => ({ path, status: "modified" }))
+  const requests: string[] = []
+  h.client.call = async (method, input) => {
+    if (method === "resolve") return { ...input, comparisonId: input.mode, snapshotId: "next" }
+    requests.push(input.comparisonId)
+    if (input.comparisonId === "staged") return staged.promise
+    if (requests.length === 2) throw Object.assign(new Error("expired"), { code: "COMPARISON_STALE" })
+    return { files: both }
+  }
+  h.find("mode:staged").onPress()
+  h.row()
+  const pending = h.next()()
+  await Promise.resolve()
+  h.find("mode:working").onPress()
+  h.row()
+  await h.flush()
+  expect(requests).toEqual(["staged", "working", "working"])
+  h.redraw.mockClear()
+  staged.resolve({ files: both.slice(1) })
+  await pending
+  expect(h.redraw).not.toHaveBeenCalled()
+  for (const f of both) expect(h.row("file", f.path)).toBeDefined()
+  expect(h.find("mode:working").selected).toBe(true)
+})
+
+test("rapid mode round trip retires stale reads before render and persistent conflicts stop at Retry", async () => {
+  const h = fixture()
+  h.trees[0].provider.modes.push("working")
+  h.issues.length = 0
+  await h.open()
+  const stale = Object.assign(new Error("expired"), { code: "COMPARISON_STALE" })
+  const first = Promise.withResolvers<never>()
+  let count = 0
+  h.client.call = async (method, input) => {
+    if (method === "resolve") return { ...input, comparisonId: String(++count) }
+    if (count === 1) return first.promise
+    throw stale
+  }
+  h.find("mode:working").onPress()
+  const staged = h.find("mode:staged")
+  const working = h.find("mode:working")
+  const old = h.next()()
+  await Promise.resolve()
+  staged.onPress()
+  working.onPress()
+  first.reject(stale)
+  await old
+  expect(count).toBe(1)
+  h.row()
+  await h.flush()
+  expect(count).toBe(3)
+  expect(h.row("status").help).toContain("expired")
+})
 
 test("native repeated ranges do not redraw; select-all moves the same diff's inline draft", async () => {
   const h = fixture()

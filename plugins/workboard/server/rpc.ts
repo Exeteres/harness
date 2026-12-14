@@ -56,6 +56,7 @@ export const inputs = {
   changes: object({ after: offset, limit }, ["after"]),
   describe: object({ providerId: id }, []),
   providers: object({}),
+  track: object({ clientId: { ...id, maxLength: 256 }, mode: comparison.mode, after: id, refresh: { type: "boolean" } }, ["clientId", "mode"]),
   worktrees: object({ directory: id, providerId: id }, []),
   resolve: object(comparison),
   files: object({ comparisonId: id }),
@@ -80,6 +81,10 @@ const summary = { id, number: positive, origin: { enum: ["board", "review"] }, r
   version: positive, replyCount: offset, createdAt: offset, statusAt: offset, updatedAt: offset }
 const issue = record({ ...summary, replies: array(message), statusHistory: array(record({ status, author, createdAt: offset, version: positive })) })
 const descriptor = record({ id, name: id, modes: array({ enum: modes }) })
+const tree = record({ repositoryId: id, worktreeId: id, root: id, provider: descriptor })
+const failures = array(object({ providerId: id, code: id, message: id, retryable: flag }))
+const resolved = record({ comparisonId: id, mode: comparison.mode, baseRevision: revision, headRevision: revision, snapshotId: id })
+const files = array(record({ path: id, status: id, binary: flag }))
 const change = record({ seq: positive, issueId: id, version: positive })
 const outputs = {
   storageInfo: record({ pluginDataDir: id }),
@@ -91,10 +96,10 @@ const outputs = {
   get: issue, create: issue, reply: issue, setStatus: issue,
   changes: object({ changes: array(change), next: offset, hasMore: flag }),
   providers: object({ providerIds: array(id) }), describe: descriptor,
-  worktrees: object({ worktrees: array(record({ repositoryId: id, worktreeId: id, root: id, provider: descriptor })),
-    errors: array(object({ providerId: id, code: id, message: id, retryable: flag })) }, ["worktrees"]),
-  resolve: record({ comparisonId: id, mode: comparison.mode, baseRevision: revision, headRevision: revision, snapshotId: id }),
-  files: object({ files: array(record({ path: id, status: id, binary: flag })) }),
+  track: object({ rows: array(object({ tree, comparison: resolved, files, error: text, removed: flag }, ["tree"])), next: id, more: flag, reset: flag, complete: flag, errors: failures }),
+  worktrees: object({ worktrees: array(tree), errors: failures }, ["worktrees"]),
+  resolve: resolved,
+  files: object({ files }),
   diff: record({ format: { enum: ["unified"] }, patch: text, binary: flag, truncated: flag }),
   inspect: record({ canDiscard: flag }),
   prepareDiscard: object({ token: id, expiresAt: positive, paths: array(id), commands: array(id), description: id }),
@@ -108,6 +113,7 @@ const methods = Object.fromEntries(Object.entries(inputs).map(([name, input]) =>
 export const Workboard = Rpc.define({
   id: rpcId, methods,
   events: {
+    reviewChanged: { schema: object({ revision: id }) },
     changed: { schema: object({ seq: positive, issueId: id, version: positive, worktreeId: id }, ["seq", "issueId", "version"]) },
     linksChanged: { schema: inputs.links },
     deliveryChanged: { schema: object(deliveryKey) },

@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto"
-import { copyFile, mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises"
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, utimes } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { basename, join } from "node:path"
-import { modes, type ChangedFile, type ComparisonInput, type Worktree } from "../../shared/provider.ts"
+import { basename, join, resolve } from "node:path"
+import { modes, type ChangedFile, type Comparison, type ComparisonInput, type Worktree } from "../../shared/provider.ts"
 import type { Registry, GitOptions } from "./index.ts"
 import { ProviderError, run } from "./process.ts"
 import { reviewPath } from "./paths.ts"
@@ -27,6 +27,33 @@ async function identity(directory: string) {
 }
 
 export const gitCommand = ["git"]
+
+// Recheck the checkout registration on cache hits, without computing a tree or
+// invoking Git. Linked worktrees point through a gitfile to their own admin dir.
+export async function liveRegistration(root: string, worktreeId: string) {
+  try {
+    const marker = join(root, ".git")
+    const info = await stat(marker)
+    let admin = marker, common = marker
+    if (!info.isDirectory()) {
+      if (!info.isFile() || info.size > 4096) return false
+      const location = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(await readFile(marker, "utf8"))
+      if (!location) return false
+      admin = resolve(root, location[1])
+      try { common = resolve(admin, (await readFile(join(admin, "commondir"), "utf8")).trimEnd()) }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+        common = admin
+      }
+    }
+    const checkout = await identity(admin)
+    const repository = common === admin ? checkout : await identity(common)
+    return `git:${repository.id}:${checkout.id}` === worktreeId
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR", "ESTALE", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) return false
+    throw error
+  }
+}
 
 // Resolve only the checkout containing the session, never its siblings.
 export async function gitRegistration(directory: string, signal?: AbortSignal, git = gitCommand) {
@@ -64,7 +91,13 @@ function parseFiles(names: string, stats: string, untracked: Set<string>) {
   return files
 }
 
-export function gitProvider(options: GitOptions): Registry {
+type Warm = {
+  previous?: string
+  publish(comparison: Comparison, files: ChangedFile[]): void
+  patch(path: string, context: number, patch: string, binary: boolean, truncated?: boolean): void
+}
+
+export function gitProvider(options: GitOptions) {
   const trees = new Map<string, Worktree>()
   const comparisons = new Map<string, ComparisonInput>()
 
@@ -128,6 +161,7 @@ export function gitProvider(options: GitOptions): Registry {
     signal?: AbortSignal,
     expected?: string,
     diff?: { path: string; context: number },
+    warm?: Warm,
   ) {
     const tree = trees.get(input.worktreeId)
     if (!tree || tree.repositoryId !== input.repositoryId) throw stale()
@@ -173,7 +207,12 @@ export function gitProvider(options: GitOptions): Registry {
       if (mode !== "branch") {
         const source = await git(["rev-parse", "--path-format=absolute", "--git-path", "index"])
         try {
+          // A newer index makes Git trust same-size edits in the original index tick.
+          // Round down before converting to seconds, never forward through a float.
+          const { mtimeNs } = await stat(source, { bigint: true })
           await copyFile(source, index)
+          const seconds = Number(mtimeNs / 1_000_000_000n)
+          await utimes(index, seconds, seconds)
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
         }
@@ -194,15 +233,62 @@ export function gitProvider(options: GitOptions): Registry {
       const snapshotId = hash(input.worktreeId, mode, from, to, headRevision ?? "", JSON.stringify([...untracked]))
       const comparisonId = `git:${snapshotId}`
       if (expected && expected !== comparisonId) throw stale()
-      if (!expected) {
+      const comparison = { comparisonId, snapshotId, mode, baseRevision, headRevision }
+      if (warm?.previous === snapshotId) return comparison
+      if (!expected && !warm) {
         comparisons.set(comparisonId, { ...input })
         if (comparisons.size > 512) comparisons.delete(comparisons.keys().next().value!)
-        return { comparisonId, snapshotId, mode, baseRevision, headRevision }
+        return comparison
       }
       const args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", from, to]
       const names = await isolated([...args, "--name-status", "-z", "--"])
       const stats = await isolated([...args, "--numstat", "-z", "--"])
       const files = parseFiles(names, stats, untracked).filter(file => reviewPath(file.path) && (!file.oldPath || reviewPath(file.oldPath)))
+      if (warm) {
+        // Keep one frozen pair of trees alive for the entire scan. Raw -z records
+        // identify patches without interpreting quoted or newline-bearing paths.
+        async function batch(group: ChangedFile[], context: number): Promise<void> {
+          const paths = group.flatMap(f => f.oldPath ? [f.oldPath, f.path] : [f.path])
+          let output: string
+          try {
+            output = await isolated([...args, "--raw", "-z", "--patch", `--unified=${context}`, "--", ...paths])
+          } catch (error) {
+            if (!(error instanceof ProviderError) || error.code !== "OUTPUT_LIMIT") throw error
+            if (group.length === 1) {
+              warm!.patch(group[0].path, context, "", !!group[0].binary, true)
+              return
+            }
+            const middle = Math.floor(group.length / 2)
+            await batch(group.slice(0, middle), context)
+            return batch(group.slice(middle), context)
+          }
+          const end = output.indexOf("\0\0")
+          if (end < 0) throw stale()
+          const raw = output.slice(0, end).split("\0")
+          const patches = output.slice(end + 2).split(/(?=^diff --git )/m)
+          const lookup = new Map(group.map(file => [file.path, file]))
+          let i = 0
+          for (const patch of patches) {
+            const rename = / [RC]\d+$/.test(raw[i++])
+            const oldPath = rename ? raw[i++] : undefined
+            const path = raw[i++]
+            const file = lookup.get(path)
+            if (!file || oldPath !== file.oldPath) throw stale()
+            lookup.delete(path)
+            warm!.patch(path, context, patch.endsWith("\n") ? patch : patch + "\n", !!file.binary)
+          }
+          if (lookup.size || i !== raw.length) throw stale()
+        }
+        for (let i = 0; i < files.length; i += 32) {
+          const group = files.slice(i, i + 32)
+          await batch(group, 3)
+          const text = group.filter(f => !f.binary)
+          if (text.length) await batch(text, 4)
+        }
+        if ((await inspect(root, signal))?.worktreeId !== input.worktreeId) throw stale()
+        warm.publish(comparison, files)
+        return comparison
+      }
       if (!diff) return { files }
       const file = files.find((item) => item.path === diff.path)
       if (!file || !Number.isSafeInteger(diff.context) || diff.context < 0 || diff.context > 1_000_000) {
@@ -216,7 +302,7 @@ export function gitProvider(options: GitOptions): Registry {
     }
   }
 
-  return (async (method, params, signal) => {
+  const call = (async (method, params, signal) => {
     switch (method) {
       case "provider.describe":
         return {
@@ -251,4 +337,5 @@ export function gitProvider(options: GitOptions): Registry {
       }
     }
   }) as Registry
+  return Object.assign(call, { snapshot })
 }

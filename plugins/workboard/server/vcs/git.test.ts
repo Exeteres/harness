@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createRegistry } from "./index.ts"
@@ -46,6 +46,89 @@ test("persisted Git roots remain available after the last session leaves and the
   expect((await registry("comparison.files", comparison)).files.map(f => f.path)).toEqual(["original"])
   await expect(registry("comparison.diff", { ...comparison, path: ".env.local", context: 3 })).rejects.toMatchObject({ code: "ACCESS_DENIED" })
   second.close()
+})
+
+test("Uncommitted sees same-size racy edits on first and repeated reads without refreshing the source index", async () => {
+  const { directory, git, write } = fixture()
+  // Reproduce a coarse checkout clock without relying on process timing.
+  git("config", "core.trustctime", "false")
+  const file = join(directory, "original"), index = join(directory, ".git/index")
+  const tick = 1700000000
+  utimesSync(file, tick, tick)
+  git("add", "original")
+  utimesSync(index, tick, tick)
+  write("original", "one\nsix\nthree\n")
+  utimesSync(file, tick, tick)
+  const source = () => {
+    const { ino, mtimeNs, ctimeNs } = statSync(index, { bigint: true })
+    return { ino, mtimeNs, ctimeNs, bytes: readFileSync(index) }
+  }
+  const before = source()
+  const provider = createRegistry()
+  const { worktrees: [tree] } = await provider("worktree.list", { directory })
+  for (let i = 0; i < 2; i++) {
+    const comparison = await provider("comparison.resolve", { ...tree, mode: "working" })
+    expect((await provider("comparison.files", comparison)).files.map(f => f.path)).toEqual(["original"])
+    expect((await provider("comparison.diff", { ...comparison, path: "original", context: 3 })).patch).toContain("-two\n+six")
+    expect(source()).toEqual(before)
+  }
+})
+
+test("Git warms both contexts from one snapshot including renamed, binary and unusual paths", async () => {
+  const { directory, git, write } = fixture()
+  git("mv", "original", "moved")
+  write("new\nfile", "text\n")
+  write("binary", "\0blob")
+  const registry = createRegistry()
+  const { worktrees: [tree] } = await registry("worktree.list", { directory })
+  const signal = new AbortController().signal
+  const listing = (await registry.warm(tree, "working", undefined, signal))!
+  expect(listing.files.map(file => file.path)).toEqual(["binary", "moved", "new\nfile"])
+  expect(await registry.warm(tree, "working", listing.comparison.snapshotId, signal)).toBeUndefined()
+  write("new\nfile", "edited\n")
+  const { comparisonId } = listing.comparison
+  for (const context of [3, 4]) {
+    expect((await registry("comparison.diff", { comparisonId, path: "new\nfile", context })).patch).toContain("+text")
+    expect((await registry("comparison.diff", { comparisonId, path: "moved", context })).patch).toContain("rename from original")
+  }
+  expect((await registry("comparison.diff", { comparisonId, path: "binary", context: 3 })).binary).toBe(true)
+  await expect(registry("comparison.diff", { comparisonId, path: "moved", context: 34 })).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+  registry.release(comparisonId)
+  await expect(registry("comparison.files", { comparisonId })).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+})
+
+test("cached Git reads reject replacement at the same path before inventory, for either first read", async () => {
+  const { directory, git, write } = fixture()
+  const root = join(directory, "sibling")
+  const registry = createRegistry()
+  for (const first of ["files", "diff"]) {
+    git("worktree", "add", "--detach", root, "HEAD")
+    write("sibling/original", "first checkout\n")
+    const tree = (await registry("worktree.list", { directory })).worktrees.find(t => t.root === root)!
+    const { comparison } = (await registry.warm(tree, "working", undefined, new AbortController().signal))!
+    const files = () => registry("comparison.files", comparison)
+    const diff = () => registry("comparison.diff", { ...comparison, path: "original", context: 3 })
+    expect((await diff()).patch).toContain("+first checkout")
+    expect((await files()).files).toHaveLength(1)
+    git("worktree", "remove", "--force", root)
+    git("worktree", "add", "--detach", root, "HEAD")
+    write("sibling/original", "replacement\n")
+    for (const read of first === "files" ? [files, diff] : [diff, files])
+      await expect(read()).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+    git("worktree", "remove", "--force", root)
+  }
+})
+
+test("an oversized Git patch does not block a sibling in the same batch", async () => {
+  const { directory, write } = fixture()
+  write("large", "x".repeat(8192))
+  write("small", "ok\n")
+  const registry = createRegistry({ maxBytes: 4096 })
+  const { worktrees: [tree] } = await registry("worktree.list", { directory })
+  const { comparison } = (await registry.warm(tree, "working", undefined, new AbortController().signal))!
+  const read = (path: string) => registry("comparison.diff", { comparisonId: comparison.comparisonId, path, context: 3 })
+  expect((await read("large")).truncated).toBe(true)
+  expect((await read("small")).patch).toContain("+ok")
 })
 
 test("global discovery deduplicates linked checkouts and distinguishes a reused path", async () => {

@@ -32,7 +32,7 @@ function fixture(values: Record<string, any> = {}) {
   }
   const services: any = {
     App: { PluginDataDir: () => "/data", PluginOptions: () => ({ autoOpenDirectory: "/demo" }) },
-    Layout: { OpenPanel: (...args: any[]) => opened.push(args) }, I18n: { Date: () => "today" },
+    Layout: { OpenPanel: (...args: any[]) => opened.push(args), ScrollGet: () => null, ScrollSet() {} }, I18n: { Date: () => "today" },
     Server: { Connected: signal(), OnEvent: () => signal(), EncodeUri: encodeURIComponent,
       RequestAsync: (_: string, path: string) => handlers.http(path),
       RpcAsync: async (_: string, method: string, input: any) => ({ ok: true, json: { output: await call(method, input) } }) },
@@ -60,7 +60,7 @@ function fixture(values: Record<string, any> = {}) {
       if (Array.isArray(node.children)) node.children.forEach(walk)
     }
     walk(panels.board.render({}, { width: 310 }))
-    return (kind: string) => nodes.find(n => n.type === kind || n.props.text === kind || n.props === kind)?.props
+    return (kind: string) => nodes.find(n => n.type === kind || n.props.text === kind || n.props === kind || n.props.key === kind)?.props
   }
   const client: any = { call, feed: { ready: true }, reconnected: signal(), online }
   return { client, ctx, flush, calls, handlers, board, opened, menus, routed, values }
@@ -124,7 +124,8 @@ test("restart skips partial sessions and never substitutes another server with t
   cache.Changed.Fire()
   await next.flush()
   const peer = JSON.stringify(["peer", "source"])
-  expect(form().selector.options.map((o: any) => o.id)).toEqual([peer, "board"])
+  expect(form().selector.options.map((o: any) => o.id)).toEqual(["board", peer])
+  expect(form().selector.options[0].group).toBeUndefined()
   form().onSelect({ value: JSON.stringify([null, "source"]) })
   expect(form().selector.value).toBe("board")
   next.routed.Fire(remote)
@@ -207,7 +208,7 @@ test("native feed and thread preserve a real PNG, source and status transitions 
   const agent = { kind: "agent", agent: "Reviewer", sessionId: "source" }
   const issue = { id: "i", number: 7, root: { id: "m", body: "Root text", author, createdAt: 1, attachments: [file] },
     status: "resolved", statusAt: 3, statusBy: agent, updatedAt: 3, replyCount: 1, version: 3,
-    replies: [{ id: "reply", body: "Reply text", author: agent, createdAt: 2 }],
+    replies: [{ id: "reply", body: "Reply text", author: agent, createdAt: 2, attachments: [file] }],
     statusHistory: [{ status: "open", author, createdAt: 1, version: 1 }, { status: "resolved", author: agent, createdAt: 3, version: 3 }] }
   h.values.preferences = { status: "all" }
   h.handlers.list = () => ({ issues: [issue], seq: 3 })
@@ -222,7 +223,8 @@ test("native feed and thread preserve a real PNG, source and status transitions 
   h.board()("1 reply").onPress()
   await h.flush()
   expect(h.board()("Root text")).toBeUndefined()
-  expect(h.board()("thread").messages[1].byline).toBe("Reviewer · Demo · today")
+  expect(h.board()("reply:reply").messages[0]).toMatchObject({ byline: "Reviewer · Demo · today",
+    attachments: [{ id: "png", dataUrl: `data:image/png;base64,${base64}` }] })
   h.board()("History").onPress()
   expect(h.board()("open · You · Demo · today")).toBeDefined()
   expect(h.board()("resolved · Reviewer · Demo · today")).toBeDefined()

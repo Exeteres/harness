@@ -15,6 +15,7 @@ export type ProviderInfo = {
     renames?: boolean
     immutableSnapshots?: boolean
     fileActions?: boolean
+    comparisonLoad?: boolean
   }
 }
 export type ProviderFailure = { providerId: string; code: string; message: string; retryable: boolean }
@@ -62,18 +63,26 @@ export type ProviderMethods = ActionMethods & {
   ]
 }
 export type ProviderMethod = keyof ProviderMethods
-type WireMethods = Omit<ProviderMethods, "provider.describe" | "worktree.list" | "comparison.files" | "comparison.diff"> & {
+export type BatchMethods = {
+  "comparison.load": [ComparisonInput & { context: 4; cursor?: string }, {
+    comparison: Comparison; files: (ChangedFile & { binary: boolean })[]
+    diffs: ({ path: string } & Required<ProviderMethods["comparison.diff"][1]>)[]
+    nextCursor: string | null
+  }]
+}
+type WireMethods = BatchMethods & Omit<ProviderMethods, "provider.describe" | "worktree.list" | "comparison.files" | "comparison.diff"> & {
   "provider.describe": [Record<string, never>, { name: string; versions: number[];
-    capabilities: Required<Omit<NonNullable<ProviderInfo["capabilities"]>, "fileActions">> & { fileActions?: boolean } }]
+    capabilities: Required<Omit<NonNullable<ProviderInfo["capabilities"]>, "fileActions" | "comparisonLoad">> &
+      { fileActions?: boolean; comparisonLoad?: boolean } }]
   "worktree.list": [Record<string, never>, { worktrees: { id: string; repositoryId: string; name: string; root: string;
     branch: string | null; availability: NonNullable<Worktree["availability"]> }[] }]
   "comparison.files": [{ comparisonId: string }, { files: (ChangedFile & { binary: boolean })[] }]
   "comparison.diff": [ProviderMethods["comparison.diff"][0], Required<ProviderMethods["comparison.diff"][1]>]
 }
-export type ProviderRequest<K extends ProviderMethod = ProviderMethod> = {
+export type ProviderRequest<K extends keyof WireMethods = keyof WireMethods> = {
   [M in K]: { version: 1; id: string; method: M; params: WireMethods[M][0] }
 }[K]
-export type ProviderResponse<K extends ProviderMethod = ProviderMethod> = { version: 1; id: string } & (
+export type ProviderResponse<K extends keyof WireMethods = keyof WireMethods> = { version: 1; id: string } & (
   | { result: WireMethods[K][1]; error?: never }
   | { error: { code: string; message: string; retryable: boolean }; result?: never }
 )

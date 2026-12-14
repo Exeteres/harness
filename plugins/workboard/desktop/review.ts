@@ -36,6 +36,7 @@ const modes = [
 ] as const
 
 const contextLimit = 10000
+const immediate = { enter: "none", exit: "none", layout: false } as const
 
 function originalText(anchor: Anchor) {
   return [anchor.before, anchor.excerpt, anchor.after].filter(line => line !== undefined).join("\n")
@@ -60,7 +61,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   let navigation = 0
   let base = "", expanded = "", width = 0, settings: Expansions = {}
   let view = contextView("", ""), rows: DiffRow[] = []
-  let truncated = false, comments = false, entries = false, expanding = ""
+  let truncated = false, comments = false, expanding = ""
   let mode: Mode = prefs.Get().mode || "all"
   const createBrowser = () => reviewTree(ctx, client, redraw, { select, openIssue: controls.open, onAction })
   let browser = createBrowser()
@@ -91,7 +92,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         note("Commands"), block(plan.commands.join("\n")),
         ui.row({ gap: 8, justify: "end" }, [
           ui.button({ text: "Cancel", autofocus: true, disabled: busy, onPress: () => { if (!busy) { preview = undefined; modal.Close() } } }),
-          ui.button({ text: "Discard changes", variant: "danger", disabled: busy, loading: busy, onPress: confirmDiscard }),
+          ui.button({ text: busy ? "Discarding…" : "Discard changes", variant: "danger", disabled: busy, onPress: confirmDiscard }),
         ]),
       ])
     },
@@ -111,15 +112,9 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         discardResult = { success: false, message: `${action.path}: ${reason} · Check the refreshed changes before preparing another preview.` }
       } finally {
         // A provider can fail after applying part of a rename. Never reuse that listing.
-        if (tree?.worktreeId === action.worktreeId && !entries) {
+        if (tree?.worktreeId === action.worktreeId) {
           refresh(requested, draft, true, action.worktreeId, file?.path, discardResult?.success ? action.path : undefined)
         } else {
-          if (tree?.worktreeId === action.worktreeId) {
-            generation++
-            loading = false
-            tree = file = comparison = target = undefined
-            files = []
-          }
           browser.invalidate(action.worktreeId)
         }
         busy = false
@@ -218,7 +213,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     comparison = snapshot
     files = changes
     file = next
-    entries = comments = false
+    comments = false
     draft = requested = target = undefined
     expanding = ""
     controls.sessions.observe(root.worktreeId)
@@ -231,7 +226,6 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     draft = resume
     if (anchor) mode = anchor.mode
     expanding = ""
-    entries = false
     comments = !!anchor && !resume
     file = tree = target = comparison = undefined
     files = []
@@ -343,7 +337,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       trees = [...inventory.values()]
       for (const t of trees) if (t.provider && (!t.availability || t.availability === "available")) descriptors.set(t.provider.id, t.provider)
       providers = [...descriptors.values()]
-      if (!root && !tree && providers.length) {
+      if (!root && !tree && inspector === generation && providers.length) {
         mode = providers.some(p => p.modes.includes(preferred)) ? preferred
           : modes.find(([m]) => providers.some(p => p.modes.includes(m)))?.[0] || "all"
       }
@@ -413,7 +407,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       }
       const active = draft
       if (pointer) task.defer(() => {
-        if (revision === selectionRevision && draft === active && !loading && !entries && !controls.pending?.(draftKey(active)))
+        if (revision === selectionRevision && draft === active && !loading && !controls.pending?.(draftKey(active)))
           controls.focus(draftKey(active), active)
       })
       return
@@ -441,7 +435,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       draft = undefined
       redraw()
     }
-    return ui.col({ key: draftKey(anchor), fill: "surface-1", pad: 10, gap: 6, maxW: 760, minW: 0, maxH: 260, scrollY: true }, [
+    return ui.col({ ...immediate, key: draftKey(anchor), fill: "surface-1", pad: 10, gap: 6, maxW: 760, minW: 0, maxH: 260, scrollY: true }, [
       ui.row({ gap: 6, align: "center" }, [
         ui.text(archived ? `Archived context · ${anchor.worktreeId} · ${anchor.mode} · ${label} · ${anchor.snapshotId}` : label,
           { grow: 1, size: 12, color: "text-strong", maxLines: 1, help: label }),
@@ -489,8 +483,9 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     function more(h: ContextHunk, side: "above" | "below") {
       const step = expansionStep(h, side)
       if (step <= 0) return
-      return ui.button({ text: `${side === "above" ? "↑" : "↓"} Expand ${side} · ${step} lines`, variant: "ghost-muted", size: "small",
-        loading: expanding === `${h[`${side}Key`]}:${side}`, disabled: loading, onPress: () => expand(h, side) })
+      const active = expanding === `${h[`${side}Key`]}:${side}`
+      return ui.button({ text: active ? `Loading ${side}…` : `${side === "above" ? "↑" : "↓"} Expand ${side} · ${step} lines`,
+        variant: "ghost-muted", size: "small", disabled: loading, onPress: () => expand(h, side) })
     }
     const displayed = rows.flatMap((line, row) => {
       if (!visible(line)) return []
@@ -521,72 +516,55 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   }
 
   function discussion(id: string, height: number) {
-    return ui.col({ key: `discussion:${id}`, maxW: 760, h: Math.max(280, Math.min(480, height * 0.55)), pad: 6, fill: "surface-1" }, [controls.thread(id)])
+    return ui.col({ ...immediate, key: `discussion:${id}`, maxW: 760, h: Math.max(280, Math.min(480, height * 0.55)), pad: 6, fill: "surface-1" }, [controls.thread(id)])
   }
 
   function render(id: string, paneWidth: number, height: number) {
     const narrow = paneWidth <= 420
     const px = paneWidth <= 600 ? 12 : 16
-    const all = client.feed.issues
-    const issues = all.filter(({ anchor }) => anchor && tree && anchor.worktreeId === tree.worktreeId && anchor.repositoryId === tree.repositoryId &&
+    const issues = client.feed.issues.filter(({ anchor }) => anchor && tree && anchor.worktreeId === tree.worktreeId && anchor.repositoryId === tree.repositoryId &&
       anchor.providerId === tree.provider?.id && file && matchesFile(anchor, file))
     const currentMode = modes.find(m => m[0] === mode)
     const supported = (value: Mode) => providers.some(p => p.modes.includes(value))
-    const extra = modes.slice(3).filter(([value]) => supported(value))
     function changeMode(value: Mode) {
+      if (mode === value || !supported(value)) return
+      // The tree reloads expanded roots by mode; keep the provider inventory in place.
+      generation++
+      controls.close()
+      file = tree = target = comparison = draft = requested = undefined
+      files = []
+      expanding = error = ""
+      loading = comments = false
       mode = value
       prefs.Set({ ...prefs.Get(), mode })
-      refresh()
+      redraw()
     }
-    const provider = tree?.provider || (providers.length === 1 ? providers[0] : undefined)
-    const badges = provider ? [provider] : providers
-    const nodes = [ui.col({ px, py: 12, gap: 10 }, [
-      ui.row({ gap: 8, align: "center" }, [
-        ui.icon("review", { size: 16, color: "icon-weak" }), ui.text("Changes", { size: 13, weight: "medium", color: "text-strong" }),
-        ...(!narrow && badges.length ? [ui.col({ px: 4, radius: 3, fill: "surface-2", shrink: true, minW: 0 }, [
-          ui.text(badges.map(p => !p.name || p.name === p.id ? p.id : `${p.name} (${p.id})`).join(" · "), { size: 10, color: "text-weak", maxLines: 1,
-            help: badges.map(p => `${p.id} · ${p.modes.join(", ")}\n${Object.entries(p.capabilities || {}).filter(([, value]) => value === true).map(([name]) => name).join(", ")}`).join("\n") }),
-        ])] : []),
-        ui.spacer({ grow: 1 }),
-        ui.button({ text: `Entries ${all.length}`, variant: entries ? "neutral" : "ghost-muted", size: "small", onPress: () => {
-          entries = !entries; controls.close(); redraw()
-        } }),
+    const nodes = [ui.row({ px, py: 8, align: "center", gap: 4, wrap: true, label: "Diff base" }, [
+      ...modes.filter(([value], i) => i < 3 || supported(value)).map(([value, text, help]) => {
+        const enabled = supported(value)
+        return ui.row({ ...immediate, key: `mode:${value}`, role: "button", label: text, help, focusable: enabled, disabled: !enabled,
+          selected: mode === value, hoverTransition: "instant", hover: enabled ? "surface-hover" : undefined,
+          px: 8, h: 26, radius: 5, center: true, shrink: false, onPress: () => changeMode(value) }, [
+          ui.text(text, { size: 13, maxLines: 1, color: !enabled ? "text-weaker" : mode === value ? "text-strong" : "text-base" }),
+        ])
+      }),
+      ui.row({ grow: 1, shrink: false, justify: "end", align: "center", gap: 4 }, [
+        note(`${trees.length} worktrees`),
         ui.iconButton({ icon: "outline-rotate-clockwise", label: "Refresh", help: "Refresh worktrees and changes", size: "small",
           disabled: loading, onPress: () => { client.refresh(); refresh() } }),
       ]),
-      note("All worktrees and their changed files. Select a file to review."),
-    ]), ui.divider({}), ui.row({ px, py: 8, align: "center", gap: 4, label: "Diff base" }, [
-      ...modes.slice(0, 3).map(([value, text]) => ui.button({ text, size: "small", pressed: mode === value, variant: mode === value ? "neutral" : "ghost-muted",
-        disabled: !supported(value), onPress: () => changeMode(value) })),
-      ...(extra.length ? [ui.button({ key: "review-modes", text: extra.find(([value]) => value === mode)?.[1] || "…",
-        size: "small", help: "More comparison modes", onPress: () => task.spawn(async () => {
-          const value = await ctx.GetService("Menu").OpenAsync({ anchorKey: "review-modes", label: "More comparison modes",
-            items: extra.map(([id, title, detail]) => ({ id, title, detail })) })
-          const choice = extra.find(([id]) => id === value)
-          if (choice && supported(choice[0])) changeMode(choice[0])
-        }) })] : []),
-      ui.spacer({ grow: 1 }), ...(narrow ? [] : [note(`${trees.length} worktrees`)]),
     ]), ui.divider({})]
-    if (discardResult) nodes.push(ui.row({ px, py: 6, align: "center" }, [
+    if (discardResult) nodes.push(ui.row({ ...immediate, px, py: 6, align: "center" }, [
       ui.text(discardResult.message, { size: 12, grow: 1, wrap: true, selectable: true, color: discardResult.success ? "status-success" : "status-warning" }),
       button("Dismiss", () => { discardResult = undefined; redraw() }),
     ]))
     if (discovering.size) nodes.push(note(`Loading worktrees: ${[...discovering].join(", ")}…`))
-    if (error || discoveryErrors.length) nodes.push(ui.col({ mx: px, my: 6, pad: 8, radius: 6, fill: "status-warning-bg", maxH: 80, scrollY: true }, [
+    if (error || discoveryErrors.length) nodes.push(ui.col({ ...immediate, mx: px, my: 6, pad: 8, radius: 6, fill: "status-warning-bg", maxH: 80, scrollY: true }, [
       ui.text([...new Set([...discoveryErrors, error].filter(Boolean))].join("\n"), { size: 12, color: "status-warning", wrap: true, selectable: true }),
       ...[...retries].map(([id, retry]) => button(`Retry ${id}`, retry)),
     ]))
-    const saved = Object.values(controls.drafts.Get()).filter(d => d.anchor && (!draft || draftKey(d.anchor) !== draftKey(draft)))
-    if (saved.length) nodes.push(ui.select({ mx: px, my: 4, placeholder: "Resume inline draft…", options: saved.map(d => ({ value: draftKey(d.anchor!), label: archiveLabel(d.anchor!) })),
-      onChange: e => {
-        const anchor = saved.find(d => draftKey(d.anchor!) === e.value)?.anchor
-        if (anchor) { navigate(); controls.close(); controls.sessions.observe(anchor.worktreeId); refresh(anchor, anchor) }
-      } }))
-    const main: UiNode[] = []
-    if (entries) {
-      if (id) main.push(controls.thread(id))
-      else main.push(ui.col({ grow: 1, pad: 10, gap: 6, scrollY: true }, all.length ? all.map(controls.card) : [note("No entries yet")]))
-    } else {
+    function inspectorContent() {
+      const main: UiNode[] = []
       if (file) {
         const language = languageFor(file.path)
         main.push(ui.row({ fill: "surface-1", gap: 8, px: 12, py: 10, align: "center" }, [
@@ -597,7 +575,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
             ui.text(`−${rows.filter(r => r.kind === "delete").length}`, { size: 12, color: "status-danger" })] : []),
         ]))
       }
-      if (loading && !expanding) main.push(ui.col({ pad: 20, align: "center" }, [note("Loading changes…")]))
+      if (loading && !expanding) main.push(ui.col({ ...immediate, pad: 20, align: "center" }, [note("Loading changes…")]))
       else if (target) {
         if (truncated) main.push(note("Truncated patch · Some lines and discussions may be missing."))
         const active = id ? issues.find(issue => issue.id === id) : undefined
@@ -606,7 +584,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         // Keep a compact copy of the original selection in the fixed heading.
         if (anchor) {
           const label = `${active?.number ? `#${active.number} · ` : ""}${anchorLabel(anchor)}`
-          main.push(ui.row({ key: `reply-context:${id}`, px: 12, py: 4, gap: 6, align: "center", fill: "bg-weak" }, [
+          main.push(ui.row({ ...immediate, key: `reply-context:${id}`, px: 12, py: 4, gap: 6, align: "center", fill: "bg-weak" }, [
             ui.text(label, { size: 11, color: "text-weak", maxLines: 1, help: archiveLabel(anchor) }),
             ui.text(anchor.excerpt.split("\n").map(line => line.trim()).join(" ↵ ") || anchor.excerpt, { mono: true, size: 12, grow: 1, minW: 0,
               maxLines: 1, help: originalText(anchor) }),
@@ -626,11 +604,12 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         main.push(controls.thread(id))
       }
       if (!id && draft && !loading && (!target || locateAnchor(draft, target, rows).stale)) main.push(editor(draft, true))
+      return main
     }
     const compact = !narrow && paneWidth <= 600
-    const sidebar = ui.col({ key: "review-tree", ...(narrow ? { h: 120 } : { w: compact ? 150 : Math.round(paneWidth * 0.34) }),
+    const sidebar = ui.col({ ...immediate, key: "review-tree", ...(narrow ? { h: 120 } : { w: compact ? 150 : Math.round(paneWidth * 0.34) }),
       px: compact ? 3 : 8, py: 10, fill: "bg-weak", label: "Worktrees" }, [browser.render({ trees, mode, tree, file, files, comparison, compact })])
-    const inspector = ui.col({ key: "review-inspector", grow: 1, minW: 0, minH: 0, label: "Diff inspector" }, main)
+    const inspector = ui.col({ ...immediate, key: "review-inspector", grow: 1, minW: 0, minH: 0, label: "Diff inspector" }, inspectorContent())
     const panes = [sidebar, ui.divider({ vertical: !narrow }), inspector]
     nodes.push(narrow ? ui.col({ grow: 1, minH: 0 }, panes) : ui.row({ grow: 1, minH: 0 }, panes),
       ui.divider({}), ui.row({ px: 12, py: 6, justify: "between" }, [
@@ -648,7 +627,6 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     },
     reveal(anchor: Anchor) {
       navigate()
-      entries = false
       draft = undefined
       requested = anchor
       if (target && !locateAnchor(anchor, target, rows).stale) {

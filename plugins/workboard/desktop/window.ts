@@ -92,11 +92,16 @@ export function setup(ctx: WindowContext) {
     })
   }
 
+  function openPanel(panel: Panel, sessionId?: string) {
+    const options = sessionId ? { sessionId } : undefined
+    layout.OpenPanel(panel, panel === "review" ? { ...options, transition: "none" } : options)
+  }
+
   function open(panel: Panel, issue: IssueSummary) {
     if (panel === "board") reference = undefined
     selected[panel] = issue.id
     if (issue.worktreeId) sessions.observe(issue.worktreeId)
-    layout.OpenPanel(panel)
+    openPanel(panel)
     run(`load:${issue.id}`, () => client.load(issue.id))
     if (panel === "review" && issue.anchor) review.reveal(issue.anchor)
     redraw()
@@ -483,8 +488,8 @@ export function setup(ctx: WindowContext) {
   function register(panel: Panel, title: string) {
     const identity = { id: panel, title, icon: panel, description: `Workboard ${title}` }
     ctx.AddMenuItem?.({ menu: "session.panel", ...identity,
-      run: sessionId => layout.OpenPanel(panel, sessionId ? { sessionId } : undefined) })
-    ctx.AddCommand({ id: panel, title: `Workboard: ${title}`, run: () => layout.OpenPanel(panel) })
+      run: sessionId => openPanel(panel, sessionId) })
+    ctx.AddCommand({ id: panel, title: `Workboard: ${title}`, run: () => openPanel(panel) })
     ctx.AddPanel({
       // The session menu item already supplies the launcher in both tab pickers.
       ...identity, closed: { icon: panel }, launcher: false, wide: panel === "review",
@@ -517,7 +522,7 @@ export function setup(ctx: WindowContext) {
     const directory = client.feed.autoOpenDirectory || ctx.GetService("App").PluginOptions?.()?.autoOpenDirectory
     if (directory ? session.directory !== directory : !client.feed.autoOpen) return
     opened = true
-    layout.OpenPanel("review", { sessionId: session.id })
+    openPanel("review", session.id)
   }
   service.RoutedChanged.Connect(autoOpen)
   client.online.Connect(() => autoOpen(service.Routed()))

@@ -22,26 +22,42 @@ description: Enter coordination mode and delegate every task in this session to 
    to execute directly within their scope, follow applicable instructions, and
    escalate missing context or ownership conflicts.
 
-5. **Keep one writer per resource, including during retries and handoffs.**
+5. **Pass on the complete design agreed with the user.** Give each worker
+   the exact, full specification for its scope and shared contracts inline or
+   point to an authoritative revision the worker can read. A summary alone is
+   insufficient. Include agreed API names and signatures, data and storage
+   schemas, storage behavior, UI interactions, examples, defaults, constraints,
+   privacy requirements, acceptance criteria, and all later corrections.
+   Require workers to check their results against that specification, report
+   evidence, and escalate any ambiguity or proposed deviation before proceeding
+   with the affected work. Never let a worker silently substitute another design.
+
+6. **Propagate changes to every affected worker.** When the user revises the
+   design, update the specification and revisit every affected increment
+   already dispatched, including completed work. Delegate corrections and
+   rechecks as needed. Before authorizing integration, verify from worker
+   reports and delegated review that the result meets the latest agreement.
+
+7. **Keep one writer per resource, including during retries and handoffs.**
    Serialize conflicting checks and use separate worktrees when needed. Never
    overwrite another worker's or the user's changes.
 
-6. **Require workers to wait for completion or provide a reliable handoff.**
+8. **Require workers to wait for completion or provide a reliable handoff.**
    Tie the handoff to the actual attempt and its exit result. A dispatch, idle
    worker, open event stream, or stale log proves neither activity nor success.
 
-7. **Act on completion reports immediately.** Resume the owning session only
+9. **Act on completion reports immediately.** Resume the owning session only
    with actionable input. Dispatch all ready next steps before yielding; never
    wait for the user to request a status update to restart stalled work.
 
-8. **Delegate integration of reviewed increments into the authorized
-   destination as dependencies permit.** Respect repository rules and existing
-   authorization for commits and merges. Report where changes actually landed.
-   Integration is not acceptance: carry pending checks and failures forward to
-   resolution.
+10. **Delegate integration of reviewed increments into the authorized
+    destination as dependencies permit.** Respect repository rules and existing
+    authorization for commits and merges. Report where changes actually landed.
+    Integration is not acceptance: carry pending checks and failures forward to
+    resolution.
 
-9. **Begin delegating immediately if a task is supplied or pending.**
-   Otherwise, briefly confirm coordination mode is active.
+11. **Begin delegating immediately if a task is supplied or pending.**
+    Otherwise, briefly confirm coordination mode is active.
 
 Optional task:
 

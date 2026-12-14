@@ -288,9 +288,9 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
       }
       if (badge) parts.push(ui.text(badge[0], { color: badge[1], size: 11, minW: compact ? 10 : 12, ml: compact ? 2 : 5, textAlign: "center" }))
       const indent = compact ? Math.min(row.depth * 8, 24) : (row.expanded === undefined ? 24 : 8) + row.depth * 8
-      return ui.frame({ key: row.key, h: 22, w: "full", minW: 0, clip: true, pl: indent,
+      return ui.frame({ key: row.key, enter: "none", exit: "none", layout: false, h: 22, w: "full", minW: 0, clip: true, pl: indent,
         pr: compact ? 2 : 8, direction: "row", align: "center", role: row.press ? "button" : "status", label: row.help, help: row.help,
-        hover: "surface-hover", fill: row.selected ? "surface-selected" : undefined, selected: row.selected,
+        hover: "surface-hover", hoverTransition: "instant", fill: row.selected ? "surface-selected" : undefined, selected: row.selected,
         focusable: !!row.press, onPress: row.press, onContextMenu: row.menu,
         keys: ["ArrowUp", "ArrowDown", "ArrowRight", "ArrowLeft", "Home", "End", "ContextMenu", "shift+F10"], onKey: e => navigate(index, e.keyName) }, parts)
     }

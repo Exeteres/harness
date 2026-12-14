@@ -73,7 +73,7 @@ test("an edited draft survives restart and replay of an unacknowledged operation
   await h.flush()
   expect(h.menus.map(m => [m.menu, m.id])).toEqual([["session.panel", "board"], ["session.panel", "review"]])
   h.routed.Fire({ serverId: "local", id: "next", directory: "/demo" })
-  expect(h.opened).toEqual([["review", { sessionId: "source" }]])
+  expect(h.opened).toEqual([["review", { sessionId: "source", transition: "none" }]])
   const form = () => h.board()("threadComposer")
   form().editor.SetText("first")
   const file = { id: "draft", name: "a.txt", mime: "text/plain", dataUrl: "data:text/plain;base64,SGk=" }

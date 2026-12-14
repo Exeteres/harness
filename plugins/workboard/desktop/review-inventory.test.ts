@@ -26,13 +26,13 @@ function fixture(actions = false, patch?: (context: number) => string | Promise<
   const jobs: Function[] = [], calls: { method: string; input: any }[] = []
   const enqueue = (fn: Function) => jobs.push(fn)
   Object.assign(globalThis, { task: { defer: enqueue, spawn: enqueue } })
-  let filter = "", dialog: any, fail = false, preferences = {}, menu: any
+  let filter = "", dialog: any, fail = false, preferences = {}
   const store = { Get: () => preferences, Set: (value: object) => { preferences = value } }
   const focus = mock((_key: string) => {})
   const services = {
     Store: { Value: () => store }, Layout: { Focus: focus }, System: { Now: () => 1 },
     Dialog: { Open() {}, Close() {}, IsOpen: () => true },
-    Menu: { OpenAsync: async (spec: any) => { menu = spec; return spec.label === "File actions" ? "discard" : "staged" } },
+    Menu: { OpenAsync: async (spec: any) => spec.label === "File actions" ? "discard" : undefined },
   }
   const ctx = { GetService: (name: keyof typeof services) => services[name], AddDialog: (d: any) => { dialog = d },
     CreateSignal: () => ({ Fire() {}, Version() {} }), CreateEditor: (text: string) => {
@@ -46,7 +46,8 @@ function fixture(actions = false, patch?: (context: number) => string | Promise<
     provider: { id, name: "Custom", modes: ["all", "branch", "staged"],
       ...(actions || patch ? { capabilities: { fileActions: actions, contextExpansion: !!patch } } : {}) } }))
   const changes = [{ path: target.path, status: "modified" }]
-  const client = { feed: { ready: true, issues }, async call(method: string, input: any) {
+  const refresh = mock(() => {})
+  const client = { feed: { ready: true, issues }, refresh, async call(method: string, input: any) {
     calls.push({ method, input })
     switch (method) {
       case "providers": return { providerIds: ["east", "west", "broken"] }
@@ -93,7 +94,7 @@ function fixture(actions = false, patch?: (context: number) => string | Promise<
     row("file", target.path).onPress()
     await flush()
   }
-  return { panel, calls, open, flush, row, find, nodesFor, focus, store, issues, changes, redraw, reveal: controls.open, next: () => jobs.shift()!, menu: () => menu, filter: (s: string) => { filter = s }, fail: () => { fail = true } }
+  return { panel, calls, open, flush, row, find, nodesFor, focus, store, issues, changes, redraw, refresh, trees, reveal: controls.open, next: () => jobs.shift()!, filter: (s: string) => { filter = s }, fail: () => { fail = true } }
 }
 
 test("native repeated ranges do not redraw; select-all moves the same diff's inline draft", async () => {
@@ -136,6 +137,37 @@ test("reply keeps source context outside the scrolling native diff and the threa
   }
   h.find("selectableDiff").onSelect({ segments: [{ row: 1, start: 0, end: 1 }] })
   expect(h.find("reply-context:current")).toBeUndefined()
+})
+
+test("Review starts with a wrapping mode toolbar and keeps count and refresh together", async () => {
+  const h = fixture()
+  h.trees[0].provider.modes.push("working", "unstaged")
+  await h.open()
+  for (const width of [920, 600, 421, 420, 320]) {
+    const nodes = h.nodesFor(false, width)
+    const [bar, divider] = nodes[0].children
+    expect(bar.props).toMatchObject({ label: "Diff base", wrap: true })
+    expect(divider.type).toBe("divider")
+    const buttons = bar.children.slice(0, -1)
+    expect(buttons.map((b: any) => b.props.label)).toEqual(["All", "Branch", "Uncommitted", "Staged", "Unstaged"])
+    for (const b of buttons) expect(b.props).toMatchObject({ role: "button", focusable: true, shrink: false, hoverTransition: "instant" })
+    const trailing = bar.children.at(-1)
+    expect(trailing.props).toMatchObject({ grow: 1, justify: "end", shrink: false })
+    expect(trailing.children[0].props).toBe("3 worktrees")
+    expect(trailing.children[1].props).toMatchObject({ label: "Refresh", help: "Refresh worktrees and changes" })
+  }
+  h.find("mode:all").onPress()
+  expect(h.find("selectableDiff")).toBeDefined()
+  h.find("mode:unstaged").onPress()
+  expect(h.row()).toBeDefined()
+  await h.flush()
+  expect(h.calls.filter(c => c.method === "providers")).toHaveLength(1)
+  expect(h.find("mode:unstaged").selected).toBe(true)
+  h.nodesFor(false, 320).find(n => n.props?.label === "Refresh").props.onPress()
+  await h.flush()
+  expect(h.refresh).toHaveBeenCalledTimes(1)
+  expect(h.calls.filter(c => c.method === "providers")).toHaveLength(2)
+  expect(h.find("mode:unstaged").selected).toBe(true)
 })
 
 test("resize keeps one tree left of the inspector or above it, with keyboard focus on the same path", async () => {
@@ -302,18 +334,16 @@ test("global inventory isolates missing descriptors, optional capabilities, and 
   h.filter("")
   h.row("directory", "lib").onPress()
   expect(h.find("folder")).toBeDefined()
-  h.find("review-modes").onPress()
+  expect(h.find("mode:unstaged")).toBeUndefined()
+  h.find("mode:staged").onPress()
   await h.flush()
-  expect(h.menu().items.map((item: any) => item.id)).toEqual(["staged"])
-  expect(h.find("Staged")).toBeDefined()
+  expect(h.find("mode:staged").selected).toBe(true)
 })
 
-test("global entries include Board; cross-mode comments remain detached until original navigation", async () => {
+test("cross-mode comments remain detached until original navigation", async () => {
   const h = fixture()
   await h.open()
-  h.find("Entries 3").onPress()
-  expect(h.find("global")).toBeDefined()
-  h.find("Entries 3").onPress()
+  expect(h.find("Entries 3")).toBeUndefined()
   h.find("Show comments 1").onPress()
   expect(h.find("before\noriginal\nafter")).toBeDefined()
   expect(h.find("selectableDiff").highlights).toEqual([])

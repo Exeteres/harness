@@ -1,0 +1,14 @@
+id = "workboard"
+name = "Workboard"
+version = "1.0.0"
+contract = "1.19"
+description = "Discuss issues across worktrees and review code changes."
+
+[[stores]]
+name = "drafts"
+
+[[stores]]
+name = "preferences"
+
+[[stores]]
+name = "unlinked"

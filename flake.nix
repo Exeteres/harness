@@ -28,9 +28,10 @@
     };
     cli = pkgs.callPackage ./nix/packages/opencode.nix {};
     dashboard = pkgs.callPackage ./plugins/exetrouter/desktop.nix {inherit exetrouter;};
+    workboard = import ./plugins/workboard/desktop.nix {inherit pkgs;};
     desktop = pkgs.callPackage ./nix/packages/opencode-rune.nix {
       opencode = cli;
-      inherit dashboard;
+      inherit dashboard workboard;
     };
     exrPlugin = pkgs.callPackage ./plugins/exetrouter {inherit exetrouter;};
   in {
@@ -40,10 +41,12 @@
       opencode-rune = desktop;
       exetrouter-opencode-plugin = exrPlugin;
       exetrouter-dashboard = dashboard;
+      workboard-opencode-plugin = import ./plugins/workboard {inherit pkgs;};
+      workboard-rune-plugin = workboard;
       default = desktop;
     };
     checks.${system} = import ./checks {
-      inherit pkgs home-manager;
+      inherit pkgs home-manager exetrouter;
       module = self.homeManagerModules.default;
     };
     formatter.${system} = pkgs.alejandra;

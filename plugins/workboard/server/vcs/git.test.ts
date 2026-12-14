@@ -1,0 +1,142 @@
+import { afterEach, expect, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { createRegistry } from "./index.ts"
+
+const dirs: string[] = []
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+function fixture() {
+  const directory = mkdtempSync(join(tmpdir(), "workboard test "))
+  dirs.push(directory)
+  const git = (...args: string[]) => {
+    const result = Bun.spawnSync(
+      ["git", "-c", "user.name=Tester", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args],
+      { cwd: directory },
+    )
+    if (!result.success) throw new Error(result.stderr.toString())
+    return result.stdout.toString()
+  }
+  const write = (name: string, value: string) => writeFileSync(join(directory, name), value)
+  git("init", "-b", "main")
+  write("original", "one\ntwo\nthree\n")
+  git("add", ".")
+  git("commit", "-m", "base")
+  return { directory, git, write }
+}
+
+test("global discovery deduplicates linked checkouts and distinguishes a reused path", async () => {
+  const a = fixture(),
+    b = fixture()
+  const linked = join(a.directory, "linked")
+  a.git("worktree", "add", "-b", "feature", linked)
+  const list = async () =>
+    (
+      await createRegistry({ repositories: [b.directory], roots: async () => [linked] })("worktree.list", {
+        directory: a.directory,
+      })
+    ).worktrees
+  const first = await list()
+  expect(first).toHaveLength(3)
+  const id = first.find((t) => t.root === linked)!.worktreeId
+  a.git("-C", linked, "switch", "-c", "another")
+  expect((await list()).find((t) => t.branch === "another")!.worktreeId).toBe(id)
+  a.git("worktree", "remove", linked)
+  a.git("worktree", "add", linked, "another")
+  expect((await list()).find((t) => t.root === linked)!.worktreeId).not.toBe(id)
+})
+
+test("Git and an external worktree retain their own modes and route colliding comparison IDs", async () => {
+  const { directory, write } = fixture()
+  write("local", "local change\n")
+  const git = createRegistry()
+  const { worktrees: [local] } = await git("worktree.list", { directory })
+  const { comparisonId } = await git("comparison.resolve", { ...local, mode: "working" })
+  const script = `
+    const {version, id, method, params} = await Bun.stdin.json()
+    const replies = {
+      'provider.describe': {id:'sample', name:'Sample', modes:['branch']},
+      'worktree.list': {worktrees:[{worktreeId:'sample:w', repositoryId:'sample:r', root:params.directory}]},
+      'comparison.resolve': {comparisonId:process.argv.at(-1), snapshotId:'test', mode:params.mode, baseRevision:null, headRevision:null},
+      'comparison.files': {files:[{path:'remote', status:'modified'}]},
+      'comparison.diff': {patch:params.comparisonId}
+    }
+    console.log(JSON.stringify({version, id, result:replies[method]}))
+  `
+  const mixed = createRegistry({ command: [process.execPath, "-e", script, comparisonId] })
+  const { worktrees } = await mixed("worktree.list", { directory })
+  expect(worktrees.map(t => t.provider?.id)).toEqual(["git", "sample"])
+  const remote = worktrees.find(t => t.worktreeId === "sample:w")!
+  expect(remote.provider?.modes).toEqual(["branch"])
+  const a = await mixed("comparison.resolve", { ...local, mode: "working" })
+  const b = await mixed("comparison.resolve", { repositoryId: remote.repositoryId, worktreeId: remote.worktreeId, mode: "branch" })
+  expect(a.comparisonId).not.toBe(b.comparisonId)
+  expect((await mixed("comparison.files", a)).files[0].path).toBe("local")
+  expect((await mixed("comparison.files", b)).files[0].path).toBe("remote")
+  expect((await mixed("comparison.diff", { comparisonId: b.comparisonId, path: "remote", context: 3 })).patch).toBe(comparisonId)
+})
+
+test("branch compares against the common ancestor, including in a linked worktree", async () => {
+  const { directory, git, write } = fixture()
+  const base = git("rev-parse", "HEAD").trim()
+  const linked = join(directory, "linked")
+  git("worktree", "add", "-b", "topic", linked)
+  write("main-only", "new\n")
+  git("add", "main-only")
+  git("commit", "-m", "advance main")
+  write("linked/topic-only", "topic\n")
+  git("-C", linked, "add", "topic-only")
+  git("-C", linked, "commit", "-m", "advance topic")
+  const provider = createRegistry()
+  const { worktrees } = await provider("worktree.list", { directory })
+  const tree = worktrees.find((tree) => tree.root === linked)!
+  const comparison = await provider("comparison.resolve", { ...tree, mode: "branch" })
+  expect(comparison.baseRevision).toBe(base)
+  const { files } = await provider("comparison.files", comparison)
+  expect(files.map((file) => file.path)).toEqual(["topic-only"])
+  git("worktree", "remove", linked)
+  git("worktree", "add", linked, "topic")
+  await expect(provider("comparison.files", comparison)).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+})
+
+test("each mode sees its own endpoints and tokens never follow edits", async () => {
+  const { directory, git, write } = fixture()
+  git("switch", "-c", "feature")
+  git("mv", "original", "renamed")
+  git("commit", "-m", "move")
+  write("staged", "index\n")
+  git("add", "staged")
+  write("renamed", "one\nchanged\nthree\n")
+  write(":(glob)*\t\n", "\0data")
+  const before = git("status", "--porcelain")
+  const p = createRegistry({ git: ["git", "-c", "color.ui=always"] })
+  const {
+    worktrees: [tree],
+  } = await p("worktree.list", { directory })
+  const expected = {
+    branch: ["renamed"],
+    staged: ["staged"],
+    unstaged: [":(glob)*\t\n", "renamed"],
+    all: [":(glob)*\t\n", "renamed", "staged"],
+    working: [":(glob)*\t\n", "renamed", "staged"],
+  }
+  for (const mode of (await p("provider.describe", {})).modes) {
+    const { comparisonId } = await p("comparison.resolve", { ...tree, mode })
+    const { files } = await p("comparison.files", { comparisonId })
+    expect(files).toStrictEqual(JSON.parse(JSON.stringify(files)))
+    expect(files.map((f) => f.path)).toEqual(expected[mode])
+    if (mode === "branch") expect(files[0]).toMatchObject({ status: "renamed", oldPath: "original" })
+    if (mode === "working") expect(files[0]).toMatchObject({ status: "untracked", binary: true })
+  }
+  expect(git("status", "--porcelain")).toBe(before)
+  const { comparisonId } = await p("comparison.resolve", { ...tree, mode: "working" })
+  const diff = (context: number) => p("comparison.diff", { comparisonId, path: "renamed", context })
+  expect((await diff(0)).patch).not.toContain("\n one\n")
+  expect((await diff(3)).patch).toContain(" one\n-two\n+changed\n three")
+  write("renamed", "one\nedited!\nthree\n")
+  await expect(diff(3)).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+  await expect(p("comparison.files", { comparisonId })).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+})

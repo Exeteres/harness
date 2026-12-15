@@ -103,7 +103,7 @@ function host() {
       if (cache.get(key)?.version !== version) cache.set(key, { version, node: build() })
       return cache.get(key)!.node
     } }, { directory: "/project", width, height: 800 }))
-    return (kind: string, n = 0) => nodes.filter(node => node.type === kind || node.props.text === kind || node.props === kind || node.props.key === kind)[n]?.props
+    return (kind: string, n = 0) => nodes.filter(node => node.type === kind || node.props.text === kind || node.props.label === kind || node.props === kind || node.props.key === kind)[n]?.props
   }
   async function flush() {
     for (let i = 0; jobs.length; i++) {
@@ -493,8 +493,20 @@ test("independent providers share a branch and filenames without sharing compari
   expect(h.calls.filter(c => c.method === "diff").map(c => [c.input.comparisonId, c.input.context])).toEqual([
     ["first:repo:one:all", 3], ["second:repo:one:all", 3], ["second:repo:one:all", 4],
   ])
-  review()("↑ Expand above · 30 lines").onPress()
+  review()("selectableDiff").onSelect({ segments: [{ row: 2, start: 0, end: 1 }], selectionSource: "pointer" })
   await h.flush()
+  const draft = review()("threadComposer")
+  draft.editor.SetText("preserve this editor")
+  const expand = review()("↑ Expand above · 30 lines")
+  expect(expand.role).toBe("button")
+  expect(expand.focusable).toBe(true)
+  expand.onPress()
+  await h.flush()
+  expect(review()("threadComposer").editor).toBe(draft.editor)
+  expect(review()("threadComposer").renderedText).toBe("preserve this editor")
+  expect(review()("selectableDiff").highlights).toHaveLength(1)
+  review()("threadComposer").onDismiss({ keyName: "Escape" })
+  expect(review()("threadComposer")).toBeUndefined()
   expect(h.calls.filter(c => c.method === "diff").at(-1).input.context).toBe(34)
   const menu = () => review()(JSON.stringify([trees[1].worktreeId, "file", "test.ts"])).onContextMenu()
   menu()
@@ -806,4 +818,28 @@ test("version conflicts reload the thread without resubmitting status or droppin
   expect(h.calls.filter(c => c.method === "setStatus")).toHaveLength(1)
   expect(h.calls.filter(c => c.method === "get")).toHaveLength(2)
   expect(board()("composer:i0").editor.Text()).toBe("preserve me")
+})
+
+test("scoped recovery coalesces stale reports and preserves the track cursor across concurrent signals", async () => {
+  const h = host()
+  const timers: Function[] = []
+  Object.assign(task, { delay: (_: number, run: Function) => timers.push(run) })
+  h.handlers.storageInfo = () => ({ pluginDataDir: directory, tracking: true, scopedRecovery: true })
+  const client = connect(h.ctx, () => {})
+  await client.sync()
+  const stale = { worktreeId: "w", comparisonId: "retired" }
+  let count = 0
+  h.handlers.track = () => {
+    if (!count++) {
+      client.track("all", false, stale)
+      client.track("all", false, stale)
+      h.reviewChanged.Fire({ revision: "2" })
+    }
+    return { rows: [], errors: [], next: String(count), more: false, complete: true, reset: count === 1 }
+  }
+  client.track("all")
+  await h.flush()
+  const calls = h.calls.filter(c => c.method === "track")
+  expect(calls).toHaveLength(2)
+  expect(calls[1].input).toMatchObject({ stale, after: "1", refresh: false })
 })

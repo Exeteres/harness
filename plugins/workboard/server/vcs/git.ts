@@ -362,7 +362,7 @@ export function gitProvider(options: GitOptions) {
       }
       const paths = file.oldPath ? [file.oldPath, file.path] : [file.path]
       const patch = await isolated([...args, `--unified=${diff.context}`, "--", ...paths])
-      return { format: "unified", patch: patch ? patch + "\n" : "", binary: file.binary, truncated: false }
+      return { format: "unified" as const, patch: patch ? patch + "\n" : "", binary: file.binary, truncated: false }
     } finally {
       await rm(temp, { recursive: true, force: true })
     }

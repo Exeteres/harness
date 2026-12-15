@@ -2,7 +2,8 @@ import type { ChangedFile, Comparison, Mode, Worktree } from "../shared/provider
 import type { IssueSummary } from "../shared/types.ts"
 import type { ReviewRow } from "../shared/rpc.ts"
 import { fileTree } from "../review/file-tree.ts"
-import { conflict, type connect } from "./client.ts"
+import { comparisonStale } from "../shared/comparison.ts"
+import type { connect } from "./client.ts"
 
 export type ReviewTreeState = {
   tracked?: ReadonlyMap<string, ReviewRow>
@@ -137,28 +138,27 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
     const entry: Entry = { loading: true }
     cache.set(worktreeId, entry)
     // A mode change, refresh, or newer selection retires this exact request.
-    task.defer(async () => {
+    let failures = 0
+    async function read(): Promise<void> {
+      if (cache.get(worktreeId) !== entry) return
       try {
-        // A checkout can change between resolve and files. Only retry an
-        // unpublished listing, once, while this request still owns the root.
-        for (let attempt = 0; cache.get(worktreeId) === entry; attempt++) {
-          const comparison = await client.call("resolve", { worktreeId, repositoryId, mode })
-          if (cache.get(worktreeId) !== entry) return
-          try {
-            const { files } = await client.call("files", { comparisonId: comparison.comparisonId })
-            if (cache.get(worktreeId) === entry) entry.listing = { comparison, files }
-            return
-          } catch (reason) {
-            if (attempt || !conflict(reason, "comparison")) throw reason
-          }
-        }
+        const comparison = await client.call("resolve", { worktreeId, repositoryId, mode })
+        if (cache.get(worktreeId) !== entry) return
+        const { files } = await client.call("files", { comparisonId: comparison.comparisonId })
+        entry.listing = { comparison, files }
       } catch (reason) {
+        if (cache.get(worktreeId) !== entry) return
+        if (comparisonStale(reason)) {
+          if (!failures++) return read()
+          task.delay(Math.min(8, 0.2 * 2 ** Math.min(6, failures - 2)), read)
+          return
+        }
         entry.error = String(reason)
-      } finally {
-        entry.loading = false
-        if (cache.get(worktreeId) === entry) { settled++; revision++; redraw() }
       }
-    })
+      entry.loading = false
+      if (cache.get(worktreeId) === entry) { settled++; revision++; redraw() }
+    }
+    task.defer(read)
   }
 
   function menu(tree: Worktree, path: string, directory: boolean, anchorKey: string, file: ChangedFile | undefined, issues: IssueSummary[]) {

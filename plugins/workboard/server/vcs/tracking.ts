@@ -5,6 +5,7 @@ import type { Progress } from "./batch.ts"
 import type { ChangedFile, Comparison, Mode, ProviderFailure, ProviderMethods, Worktree } from "../../shared/provider.ts"
 import { reviewPath } from "./paths.ts"
 import type { ReviewProgress } from "../../shared/rpc.ts"
+import { comparisonStale } from "../../shared/comparison.ts"
 
 type Read<K extends keyof ProviderMethods> = (input: ProviderMethods[K][0], signal: AbortSignal) => Promise<ProviderMethods[K][1]>
 type Scope = { tree: Worktree; mode: Mode; generation: number }
@@ -21,7 +22,7 @@ type Reads = {
 }
 export type TrackingEvent =
   | { type: "inventory"; providerId: string; worktrees: Worktree[]; errors: ProviderFailure[] }
-  | ({ type: "invalidate" | "remove" } & Scope)
+  | ({ type: "invalidate" | "remove"; recovering?: boolean } & Scope)
   | ({ type: "files"; comparison: Comparison; files: ChangedFile[] } & Scope)
   | ({ type: "diff"; comparison: Comparison; path: string; context: number; diff: Diff } & Scope)
   | ({ type: "complete"; comparison: Comparison } & Scope)
@@ -136,6 +137,7 @@ type Root = Scope & {
   paths?: Set<string>
   broad?: boolean
   suspended?: boolean
+  recovery?: { attempts: number; due: number }
 }
 type Source = { id: string; due: number; failures: number; running: boolean }
 const backoff = (failures: number) => Math.min(60_000, 1000 * 2 ** Math.min(failures - 1, 6))
@@ -190,6 +192,7 @@ export function createTracking(options: TrackingOptions) {
 
   function invalidate(root: Root, delay = 0) {
     if (!active(root) || root.suspended) return
+    if (root.recovery && root.recovery.due > clock.now()) return
     const due = clock.now() + delay
     if (!root.probe && !root.failures && root.due !== Infinity) {
       root.due = Math.min(root.due, due)
@@ -206,6 +209,27 @@ export function createTracking(options: TrackingOptions) {
     root.due = due
     root.failures = 0
     onEvent({ type: "invalidate", ...scope(root) })
+  }
+
+  // A retired handle is not a missing checkout. Keep its monitor and queue
+  // one fresh resolve. A short-lived replacement can expire again on the
+  // first wider read, so a successful preload alone doesn't reset backoff.
+  function recover(worktreeId: string) {
+    const root = roots.get(worktreeId)
+    if (!root || !active(root) || root.suspended) return
+    const now = clock.now()
+    if (root.recovery && root.recovery.due > now) return
+    const attempts = root.recovery && now - root.recovery.due < 30_000 ? root.recovery.attempts + 1 : 1
+    root.controller?.abort()
+    root.generation = ++sequence
+    root.snapshot = root.paths = undefined
+    root.broad = root.hinted = root.probe = false
+    root.failures = 0
+    root.due = now + Math.min(8000, 200 * 2 ** Math.min(6, attempts - 1))
+    root.recovery = { attempts, due: root.due }
+    busy(root)
+    onEvent({ type: "invalidate", ...scope(root), recovering: true })
+    wake()
   }
 
   function remove(root: Root) {
@@ -236,9 +260,15 @@ export function createTracking(options: TrackingOptions) {
 
   async function discover(source: Source) {
     const providerId = source.id
+    let retry = false
     try {
       const { worktrees, errors = [] } = await options.inventory(providerId, lifetime.signal)
       if (lifetime.signal.aborted || source.due !== Infinity) return
+      if (errors.length && errors.every(comparisonStale)) {
+        retry = true
+        source.failures++
+        return
+      }
       const mounted = new Map<string, Worktree>()
       for (const tree of worktrees) {
         if (tree.availability && tree.availability !== "available") continue
@@ -263,6 +293,7 @@ export function createTracking(options: TrackingOptions) {
         } else if (!tree || identity(root.tree) !== identity(tree)) remove(root)
         else if (root.suspended) {
           root.suspended = false
+          root.recovery = undefined
           root.due = Infinity
           invalidate(root)
         }
@@ -278,11 +309,13 @@ export function createTracking(options: TrackingOptions) {
     } catch (error) {
       if (!lifetime.signal.aborted) {
         source.failures++
-        onEvent({ type: "error", providerId, error })
+        if (comparisonStale(error)) retry = true
+        else onEvent({ type: "error", providerId, error })
       }
     } finally {
       source.running = false
-      if (source.due === Infinity) discovering.delete(source)
+      if (retry) discovering.add(source)
+      else if (source.due === Infinity) discovering.delete(source)
       source.due = Math.min(source.due, clock.now() + (source.failures ? backoff(source.failures) : inventoryMs))
     }
   }
@@ -350,9 +383,9 @@ export function createTracking(options: TrackingOptions) {
           onEvent({ type: "diff", ...scope(root), comparison, path, context, diff })
           busy(root, ++indexed, files.length)
         } catch (error) {
+          if (comparisonStale(error)) throw error
           fail(error, path)
           failed = true
-          if ((error as { code?: string })?.code === "COMPARISON_STALE") break
         }
       }
       if (!valid()) return
@@ -369,6 +402,7 @@ export function createTracking(options: TrackingOptions) {
       onEvent({ type: "complete", ...scope(root), comparison })
     } catch (error) {
       if (!valid()) return
+      if (comparisonStale(error)) return recover(tree.worktreeId)
       if (changes.has(root)) counts.set(root, { done: 0, total: counts.get(root)?.total })
       root.due = clock.now() + backoff(++root.failures)
       fail(error)
@@ -470,6 +504,7 @@ export function createTracking(options: TrackingOptions) {
     if (!root || lifetime.signal.aborted) return
     remove(root)
     const source = sources.find(item => item.id === root.providerId)!
+    discovering.add(source)
     source.due = 0
     wake()
   }
@@ -486,5 +521,5 @@ export function createTracking(options: TrackingOptions) {
     roots.clear()
     await Promise.allSettled(jobs)
   }
-  return { start: setMode, setMode, refresh, rescan, retire, stop, progress }
+  return { start: setMode, setMode, refresh, rescan, recover, retire, stop, progress }
 }

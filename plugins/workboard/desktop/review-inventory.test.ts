@@ -27,7 +27,8 @@ function fixture(actions = false, patch?: (context: number) => string | Promise<
   mock.module("@opencode/ui", () => ui)
   const jobs: Function[] = [], calls: { method: string; input: any }[] = []
   const enqueue = (fn: Function) => jobs.push(fn)
-  Object.assign(globalThis, { task: { defer: enqueue, spawn: enqueue } })
+  const delayed: { seconds: number; run: Function }[] = []
+  Object.assign(globalThis, { task: { defer: enqueue, spawn: enqueue, delay: (seconds: number, run: Function) => delayed.push({ seconds, run }) } })
   let filter = "", dialog: any, fail = false, preferences = {}
   const store = { Get: () => preferences, Set: (value: object) => { preferences = value } }
   const focus = mock((_key: string) => {})
@@ -86,7 +87,7 @@ function fixture(actions = false, patch?: (context: number) => string | Promise<
     return nodes
   }
   function find(key: string, modal = false) {
-    return nodesFor(modal).find(n => [n.type, n.props, n.props?.text, n.props?.key].includes(key))?.props
+    return nodesFor(modal).find(n => [n.type, n.props, n.props?.text, n.props?.label, n.props?.key].includes(key))?.props
   }
   const row = (...parts: string[]) => find(JSON.stringify([target.worktreeId, ...parts]))
   async function flush() { while (jobs.length) await jobs.shift()!() }
@@ -101,7 +102,7 @@ function fixture(actions = false, patch?: (context: number) => string | Promise<
   }
   const emit = (rows: ReviewRow[], page: Partial<Output<"track">> = {}, mode: Mode = "all") =>
     notify(mode, { rows, next: "cursor", reset: false, complete: true, more: false, errors: [], ...page })
-  return { panel, client, calls, open, flush, row, find, nodesFor, focus, store, issues, changes, redraw, refresh, trees, controls, emit, reveal: controls.open, next: () => jobs.shift()!, filter: (s: string) => { filter = s }, fail: () => { fail = true } }
+  return { panel, client, delayed, calls, open, flush, row, find, nodesFor, focus, store, issues, changes, redraw, refresh, trees, controls, emit, reveal: controls.open, next: () => jobs.shift()!, filter: (s: string) => { filter = s }, fail: () => { fail = true } }
 }
 
 function tracking() {
@@ -382,7 +383,7 @@ test("Uncommitted retries an expired initial listing once and ignores a late sta
   expect(h.find("mode:working").selected).toBe(true)
 })
 
-test("rapid mode round trip retires stale reads before render and persistent conflicts stop at Retry", async () => {
+test("rapid mode round trip retires stale reads before render and persistent conflicts back off until the listing settles", async () => {
   const h = fixture()
   h.trees[0].provider.modes.push("working")
   h.issues.length = 0
@@ -393,6 +394,7 @@ test("rapid mode round trip retires stale reads before render and persistent con
   h.client.call = async (method, input) => {
     if (method === "resolve") return { ...input, comparisonId: String(++count) }
     if (count === 1) return first.promise
+    if (count === 6) return { files: h.changes }
     throw stale
   }
   h.find("mode:working").onPress()
@@ -408,7 +410,14 @@ test("rapid mode round trip retires stale reads before render and persistent con
   h.row()
   await h.flush()
   expect(count).toBe(3)
-  expect(h.row("status").help).toContain("expired")
+  for (const seconds of [0.2, 0.4, 0.8]) {
+    expect(h.row("status").help).toBe("Loading…")
+    expect(h.delayed).toHaveLength(1)
+    expect(h.delayed[0].seconds).toBe(seconds)
+    await h.delayed.shift()!.run()
+  }
+  expect(h.row("file", target.path)).toBeDefined()
+  expect(h.delayed).toHaveLength(0)
 })
 
 test("native repeated ranges do not redraw; select-all updates the dock below the same diff", async () => {
@@ -578,11 +587,12 @@ test("stale expansion leaves the original diff and docked draft mounted without 
   const start = h.calls.length
   h.find("↑ Expand above · 30 lines").onPress()
   await h.flush()
-  expect(h.calls.slice(start).map(c => c.method)).toEqual(["diff"])
+  expect(h.calls.slice(start).map(c => c.method)).toEqual(["diff", "resolve", "files", "diff", "diff", "diff"])
+  expect(h.delayed).toHaveLength(1)
   expect(h.find("selectableDiff").rows).toEqual(before.rows)
   expect(h.find("selectableDiff").highlights).toEqual(before.highlights)
   expect(h.find("composer")).toBeDefined()
-  expect(h.nodesFor().some(n => String(n.props).includes("Refresh to load"))).toBe(true)
+  expect(h.nodesFor().some(n => String(n.props).includes("Refresh to load"))).toBe(false)
 })
 
 test("expansion uses the remaining seven lines and caps each side independently", async () => {
@@ -599,11 +609,11 @@ test("expansion uses the remaining seven lines and caps each side independently"
   await h.flush()
   expect(h.calls.filter(c => c.method === "diff").at(-1)?.input.context).toBe(10001)
   expect(h.find("selectableDiff").rows.filter((r: any) => r.kind === "context")).toHaveLength(10000 + 9993)
-  expect(h.nodesFor().some(n => n.props?.text?.includes?.("Expand above"))).toBe(false)
+  expect(h.nodesFor().some(n => n.props?.label?.includes?.("Expand above"))).toBe(false)
   h.find("↓ Expand below · 7 lines").onPress()
   await h.flush()
   expect(h.find("selectableDiff").rows.filter((r: any) => r.kind === "context")).toHaveLength(20000)
-  expect(h.nodesFor().some(n => n.props?.text?.includes?.("Expand below"))).toBe(false)
+  expect(h.nodesFor().some(n => n.props?.label?.includes?.("Expand below"))).toBe(false)
 })
 
 test("a same-file reveal clears an excluding filter and supersedes a pending expansion", async () => {
@@ -703,4 +713,104 @@ test("discard refreshes the selected comparison after success and partial failur
     expect(h.find(failed ? "lib/a.ts: Error: partially applied · Check the refreshed changes before preparing another preview." :
       "Discarded uncommitted changes · lib/a.ts")).toBeDefined()
   }
+})
+
+function expandableTracking() {
+  const h = tracking()
+  function row(id: string) {
+    const row = h.warm(id)
+    row.tree.provider!.capabilities = { comparisonModes: ["all"], contextExpansion: true }
+    return row
+  }
+  h.emit([row("first")])
+  return { ...h, listing: row }
+}
+
+test("retired selection and probe reads never expose errors, even between signals", async () => {
+  const h = expandableTracking()
+  const reads: string[] = []
+  h.client.call = async (_, { comparisonId, context }) => {
+    reads.push(`${comparisonId}:${context}`)
+    if (comparisonId === "first" || (comparisonId === "second" && context === 4))
+      throw Object.assign(new Error("Resolve the comparison again"), { code: "COMPARISON_STALE", retryable: false })
+    if (comparisonId === "denied") throw Object.assign(new Error("Access denied"), { code: "ACCESS_DENIED" })
+    return { patch: contextPatch(context) }
+  }
+  await h.pick()
+  for (const id of ["second", "third"]) {
+    expect(h.nodesFor().some(n => /Retry|Resolve the comparison|Stale ·/.test(String(n.props)))).toBe(false)
+    h.emit([h.listing(id)])
+    await h.flush()
+  }
+  expect(reads).toEqual(["first:3", "second:3", "second:4", "third:3", "third:4"])
+  const before = h.find("selectableDiff")
+  h.emit([h.listing("denied")])
+  await h.flush()
+  expect(h.nodesFor().some(n => String(n.props).includes("Access denied"))).toBe(true)
+  expect(h.client.track).toHaveBeenCalledTimes(3)
+  h.emit([h.listing("latest")])
+  await h.flush()
+  expect(h.nodesFor().some(n => String(n.props).includes("Access denied"))).toBe(false)
+  expect(h.find("selectableDiff").key).toBe(before.key)
+})
+
+test("consecutive retired expansions preserve the mounted composer, anchor and viewport keys until wide replay succeeds", async () => {
+  const h = expandableTracking()
+  const compose = mock((key: string, anchor: Target, dismiss: () => void) => ({ type: "text", props: "unsent draft" }))
+  Object.assign(h.controls, { composer: compose })
+  const reads: string[] = []
+  h.client.call = async (_, { comparisonId, context }) => {
+    reads.push(`${comparisonId}:${context}`)
+    if (context > 4 && ["first", "second"].includes(comparisonId)) throw { recovery: "resolve_again" }
+    return { patch: `@@ -1,${context + 1} +1,${context + 1} @@\n-x\n+y\n${" same\n".repeat(context)}` }
+  }
+  await h.pick()
+  h.find("selectableDiff").onSelect({ segments: [{ row: 2, start: 0, end: 1 }] })
+  const before = h.find("selectableDiff")
+  const [key, anchor, dismiss] = compose.mock.calls.at(-1)!
+  const mounted = () => {
+    const diff = h.find("selectableDiff")
+    expect(diff.key).toBe(before.key)
+    expect(diff.keepVisibleRange).toEqual(before.keepVisibleRange)
+    expect(diff.highlights).toEqual(before.highlights)
+    expect(h.find("unsent draft")).toBeDefined()
+    expect(compose.mock.calls.at(-1)![0]).toBe(key)
+    expect(compose.mock.calls.at(-1)![1]).toBe(anchor)
+    expect(anchor.snapshotId).toBe("first")
+    expect(h.nodesFor().some(n => /Retry|Stale ·|Refresh to load/.test(String(n.props)))).toBe(false)
+  }
+  const action = h.nodesFor().find(n => n.props?.label === "↓ Expand below · 30 lines")
+  const link = action.children[0]
+  expect(link.props[0].href).toBe("expand:below")
+  link.children.onLink({ href: "expand:above" })
+  expect(h.find("↓ Expand below · 30 lines").disabled).toBe(false)
+  link.children.onLink({ href: "expand:below" })
+  expect(h.find("Loading below…").disabled).toBe(true)
+  for (const [id, next] of [["first", "second"], ["second", "fresh"]]) {
+    await h.flush()
+    mounted()
+    expect(h.client.track).toHaveBeenLastCalledWith("all", false, { worktreeId: target.worktreeId, comparisonId: id })
+    h.emit([{ tree: h.listing(id).tree }], { complete: false })
+    expect(h.row("file", target.path).selected).toBe(true)
+    expect(h.find("selectableDiff").rows).toEqual(before.rows)
+    mounted()
+    h.emit([h.listing(next)])
+    mounted()
+  }
+  await h.flush()
+  expect(reads).toEqual(["first:3", "first:4", "first:34", "second:3", "second:4", "second:34", "fresh:3", "fresh:4", "fresh:34"])
+  mounted()
+  expect(h.find("selectableDiff").rows.length).toBe(before.rows.length + 30)
+  h.emit([h.listing("sync")])
+  await h.flush()
+  mounted()
+  // A late dismissal from a previous editor cannot close its replacement.
+  h.find("selectableDiff").onSelect({ segments: [{ row: 1, start: 0, end: 1 }] })
+  dismiss()
+  await h.flush()
+  expect(h.find("unsent draft")).toBeDefined()
+  expect(compose.mock.calls.at(-1)![1]).not.toBe(anchor)
+  compose.mock.calls.at(-1)![2]()
+  await h.flush()
+  expect(h.find("unsent draft")).toBeUndefined()
 })

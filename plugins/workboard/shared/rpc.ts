@@ -17,7 +17,7 @@ export type Events = {
 // Tuples describe [input, output]. No worktreeId means the global board.
 // List seq is the snapshot watermark. Changes are global and ordered by seq.
 export type Methods = {
-  storageInfo: [Record<string, never>, { pluginDataDir: string; tracking?: boolean; autoOpen?: boolean; autoOpenDirectory?: string }]
+  storageInfo: [Record<string, never>, { pluginDataDir: string; tracking?: boolean; scopedRecovery?: boolean; autoOpen?: boolean; autoOpenDirectory?: string }]
   // Read-only session history, ordered by first observation in this worktree.
   links: [{ worktreeId: string }, SessionLinks]
   observeHistory: [{ sessionId: string; messageIds: string[] }, { observed: number; incomplete?: boolean }]
@@ -41,7 +41,7 @@ export type Methods = {
   changes: [{ after: number; limit?: number }, { changes: Change[]; next: number; hasMore: boolean }]
   describe: ProviderMethods["provider.describe"]
   providers: [Record<string, never>, { providerIds: string[] }]
-  track: [{ clientId: string; mode: Mode; after?: string; refresh?: boolean },
+  track: [{ clientId: string; mode: Mode; after?: string; refresh?: boolean; stale?: { worktreeId: string; comparisonId: string } },
     { rows: ReviewRow[]; next: string; more: boolean; reset: boolean; complete: boolean; errors: ProviderFailure[];
       progress?: ReviewProgress; remaining?: number }]
   worktrees: ProviderMethods["worktree.list"]

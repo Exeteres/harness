@@ -4,7 +4,8 @@ import type { Output, ReviewProgress, ReviewRow } from "../shared/rpc.ts"
 import type { DraftFile } from "./attachments.ts"
 import type { Anchor, IssueSummary, SessionRef, Status } from "../shared/types.ts"
 import type { sessionsFor } from "./sessions.ts"
-import { conflict, type connect } from "./client.ts"
+import { comparisonStale } from "../shared/comparison.ts"
+import type { connect } from "./client.ts"
 import { reviewTree, type ReviewTreeAction } from "./review-tree.ts"
 import {
   anchorLabel, contextView, languageFor, lines, matchesFile, nextExpansion, rowText, sourceKey,
@@ -90,6 +91,11 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   let resetSeen: Set<string> | undefined
   let staleView = ""
   let reading: string | undefined
+  const recovering = new Set<string>()
+  let legacyRetry: TaskHandle | undefined, legacyFailures = 0
+  let intent: { key: string; side: "above" | "below"; count: number } | undefined
+  const mismatch = () => Object.assign(new Error("Comparison changed during projection"), { code: "COMPARISON_STALE" })
+  const delay = (attempt: number) => Math.min(8, 0.2 * 2 ** Math.min(6, attempt))
 
   // Explicit navigation must reveal even a previously filtered or folded path.
   // The tree owns its transient query and focus; expansion preferences live in Store.
@@ -139,7 +145,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         // A provider can fail after applying part of a rename. Never reuse that listing.
         if (client.feed.tracking) client.track(mode, true)
         else if (tree?.worktreeId === action.worktreeId) {
-          refresh(requested, draft, true, action.worktreeId, file?.path, discardResult?.success ? action.path : undefined)
+          refresh(requested, draft, action.worktreeId, file?.path, discardResult?.success ? action.path : undefined)
         } else {
           browser.invalidate(action.worktreeId)
         }
@@ -177,7 +183,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         return
       }
       controls.close()
-      refresh(undefined, undefined, true, root.worktreeId, path)
+      refresh(undefined, undefined, root.worktreeId, path)
     }
   }
 
@@ -194,30 +200,55 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     if (!activity && !discovering.size) redraw()
   }
 
-  function job(work: (current: () => boolean) => Promise<void>, recover = true) {
+  function recoverTracked(root: Worktree, snapshot: Comparison) {
+    const worktreeId = root.worktreeId
+    if (recovering.has(worktreeId) || tracked.get(worktreeId)?.comparison?.comparisonId !== snapshot.comparisonId) return
+    recovering.add(worktreeId)
+    client.track(mode, false, { worktreeId, comparisonId: snapshot.comparisonId })
+  }
+
+  function job(work: (current: () => boolean) => Promise<void>) {
     reading = undefined
     const token = beginInspection()
     const current = () => token === generation
     loading = true
     error = ""
     redraw()
-    task.defer(async () => {
-      try { if (current()) await work(current) }
-      catch (reason) {
+    let failures = 0
+    async function run(): Promise<void> {
+      if (!current()) return
+      try {
+        if (failures && tree && file) {
+          const { repositoryId, worktreeId } = tree
+          const snapshot = await client.call("resolve", { mode, repositoryId, worktreeId })
+          if (!current()) return
+          const listing = await client.call("files", { comparisonId: snapshot.comparisonId })
+          if (!current()) return
+          files = listing.files
+          comparison = snapshot
+          const next = files.find(f => f.path === file!.path)
+          if (!next) throw new Error("The file is no longer in this comparison.")
+          await inspect(current, tree, snapshot, next)
+        } else await work(current)
+      } catch (reason) {
         if (!current()) return
-        const stale = conflict(reason, "comparison")
-        if (target && stale) error = "The comparison changed. Refresh to load the latest changes."
-        else if (recover && stale) refresh(requested, draft, false, tree?.worktreeId, file?.path)
-        else error = String(reason)
-      } finally {
-        if (current()) { inspection = -1; loading = false; expanding = ""; redraw() }
+        if (comparisonStale(reason)) {
+          if (client.feed.tracking && tree && comparison) recoverTracked(tree, comparison)
+          else {
+            if (!failures++) return run()
+            task.delay(delay(failures - 2), run)
+            return
+          }
+        } else { intent = undefined; error = String(reason) }
       }
-    })
+      if (current()) { inspection = -1; loading = false; expanding = ""; redraw() }
+    }
+    task.defer(run)
   }
 
   function project(patch: string, next: Expansions) {
     const projected = contextView(base, patch, next)
-    if (projected.stale && !truncated) throw new Error("File changed while loading context. Refresh the diff and retry.")
+    if (projected.stale && !truncated) throw mismatch()
     view = projected
     expanded = patch
     settings = next
@@ -238,6 +269,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     if (change.binary) {
       if (previous && (draft || requested)) { staleView = "File became binary."; return }
       commit()
+      intent = undefined
       target = undefined
       return
     }
@@ -251,43 +283,56 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     const nextTarget = { ...snapshot, providerId: provider.id, repositoryId: root.repositoryId, worktreeId: root.worktreeId,
       path: change.path, oldPath: change.oldPath, status: change.status }
     const limited = !!(initial.truncated || probe.truncated)
-    const nextWidth = previous && !limited && context === 4 ? Math.max(width, context) : context
+    let nextWidth = previous && !limited && context === 4 ? Math.max(width, context) : context
     if (nextWidth > context) nextRead()
     const wide = nextWidth > context ? await client.call("diff", { ...query, context: nextWidth }) : probe
     if (!current()) return
     if (wide.binary || (wide.truncated && !limited)) throw new Error("More context is unavailable for this file.")
-    const patch = limited ? initial.patch : wide.patch
+    let patch = limited ? initial.patch : wide.patch
     // A worktree snapshot may change solely because a sibling file changed.
     // Keep native selection, expanded rows and original draft identity intact.
-    if (previous && base === initial.patch && expanded === patch && limited === truncated && previous.path === change.path &&
-        previous.oldPath === change.oldPath && previous.status === change.status) {
+    const same = previous && base === initial.patch && expanded === patch && limited === truncated &&
+      previous.path === change.path && previous.oldPath === change.oldPath && previous.status === change.status
+    if (same && !intent) {
       commit()
       target = nextTarget
       return
     }
-    if (previous && (draft || requested)) { staleView = "File changed."; return }
-    const next = contextView(initial.patch, patch, previous ? settings : {})
-    if (next.stale && !limited) throw new Error("File changed while loading context. Refresh the diff and retry.")
+    if (!same && previous && (draft || requested)) { staleView = "File changed."; return }
+    let nextSettings: Expansions = previous ? settings : {}
+    let next = same ? view : contextView(initial.patch, patch, nextSettings)
+    if (next.stale && !limited) throw mismatch()
+    // Stage the entire replacement, including an interrupted expansion or
+    // issue reveal. A failed wider read must not publish the narrow patch.
+    const pending = intent
+    const reveal = !previous && requested && context === 4 && !limited && locateAnchor(requested, nextTarget, lines(next.diff)).stale
+    const count = pending?.count ?? (reveal ? Math.min(contextLimit, prefs.Get().context || 3) : 3)
+    if (count > 3 && !limited && context === 4 && (!pending || next.hunks.some(h => h[`${pending.side}Key`] === pending.key))) {
+      if (nextWidth <= count) nextRead()
+      const wider = nextWidth <= count ? await client.call("diff", { ...query, context: count + 1 }) : wide
+      if (!current()) return
+      if (!wider.truncated && !wider.binary) {
+        nextSettings = { ...nextSettings }
+        if (pending) nextSettings[pending.key] = { ...settings[pending.key], [pending.side]: count }
+        else for (const hunk of next.hunks) nextSettings[hunk.aboveKey] = { above: count, below: count }
+        patch = wider.patch
+        nextWidth = Math.max(nextWidth, count + 1)
+        next = contextView(initial.patch, patch, nextSettings)
+        if (next.stale) throw mismatch()
+        if (pending) prefs.Set({ ...prefs.Get(), context: Math.max(prefs.Get().context || 3, count) })
+      } else if (pending) throw new Error("More context is unavailable for this file.")
+    }
+    if (!same && previous && (draft || requested)) { staleView = "File changed."; return }
+    intent = undefined
     commit()
     base = initial.patch
     expanded = patch
     truncated = limited
     width = nextWidth
-    if (!previous) settings = {}
+    settings = nextSettings
     view = next
     rows = lines(view.diff)
     target = nextTarget
-    if (requested && context === 4 && !truncated && locateAnchor(requested, target, rows).stale) {
-      const count = Math.min(contextLimit, Math.max(3, prefs.Get().context || 3))
-      if (count <= 3) return
-      nextRead()
-      const wider = await client.call("diff", { ...query, context: count + 1 })
-      if (!current() || wider.truncated || wider.binary) return
-      const next: Expansions = {}
-      for (const hunk of view.hunks) next[hunk.aboveKey] = { above: count, below: count }
-      project(wider.patch, next)
-      width = count + 1
-    }
   }
 
   function select(root: Worktree, snapshot: Comparison, changes: ChangedFile[], next?: ChangedFile) {
@@ -299,6 +344,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     files = changes
     file = next
     comments = false
+    intent = undefined
     draft = requested = target = undefined
     expanding = ""
     controls.sessions.observe(root.worktreeId)
@@ -310,6 +356,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   // The client owns the cursor, lease and reconnect generation. Only fetch the
   // selected patch; all listings (including folded roots) arrive on the signal.
   function readTracked(root: Worktree, snapshot: Comparison, change?: ChangedFile) {
+    if (recovering.has(root.worktreeId)) { generation++; reading = undefined; loading = !target; return }
     const token = beginInspection()
     reading = snapshot.comparisonId
     expanding = error = ""
@@ -321,10 +368,12 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         await inspect(current, root, snapshot, change)
       } catch (reason) {
         if (!current()) return
+        if (comparisonStale(reason)) return recoverTracked(root, snapshot)
+        intent = undefined
         if (target) staleView = String(reason)
         else error = String(reason)
       } finally {
-        if (current()) { inspection = -1; reading = undefined; loading = false; redraw() }
+        if (current()) { inspection = -1; reading = undefined; loading = recovering.has(root.worktreeId) && !target; redraw() }
       }
     })
   }
@@ -349,7 +398,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     const snapshot = row?.comparison
     const source = file ?? requested
     const next = source && (row?.files?.find(f => f.path === source.path) ?? row?.files?.find(f => matchesFile(source, f)))
-    if (row && !unavailable && !row.error && (!snapshot || !row.files) && root?.provider?.modes.includes(mode)) {
+    if (row && !unavailable && !row.error && (recovering.has(id) || !snapshot || !row.files) && root?.provider?.modes.includes(mode)) {
       if (reading || expanding) {
         generation++
         reading = undefined
@@ -380,6 +429,16 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     readTracked(root, snapshot, next)
   }
 
+  // Legacy servers flattened stale errors and lack a scoped invalidation
+  // request. Coalesce them into one delayed refresh for the active view.
+  function retryLegacy() {
+    if (legacyRetry) return
+    legacyRetry = task.delay(delay(legacyFailures++), () => {
+      legacyRetry = undefined
+      client.track(mode, true)
+    })
+  }
+
   function receive(nextMode: Mode, page: Output<"track">) {
     if (!started || !client.feed.tracking || mode !== nextMode) return
     const activeId = tree?.worktreeId ?? requested?.worktreeId
@@ -388,12 +447,26 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     // evict an existing root until the replacement inventory is authoritative.
     if (page.reset) resetSeen = new Set()
     let changed = false
-    for (const row of page.rows) {
+    for (let row of page.rows) {
       const id = row.tree.worktreeId
       if (row.comparison && row.comparison.mode !== mode) continue
-      if (row.removed) { changed = tracked.delete(id) || changed; continue }
+      if (row.removed) { recovering.delete(id); changed = tracked.delete(id) || changed; continue }
       resetSeen?.add(id)
       const old = tracked.get(id)
+      if (row.error && comparisonStale(row.error)) {
+        row = { tree: row.tree }
+        recovering.add(id)
+        retryLegacy()
+      }
+      if (!row.comparison && !row.error && old?.comparison && old.tree.root === row.tree.root &&
+          old.tree.provider?.id === row.tree.provider?.id && old.tree.repositoryId === row.tree.repositoryId &&
+          (!row.tree.availability || row.tree.availability === "available")) {
+        recovering.add(id)
+        if (id === activeId) reconcileSelection()
+        continue
+      }
+      if (row.comparison && old?.comparison?.comparisonId === row.comparison.comparisonId && recovering.has(id) && !row.error) continue
+      if (row.comparison || row.error || row.tree.availability === "unavailable" || row.tree.availability === "missing") recovering.delete(id)
       if (old && old.comparison?.comparisonId === row.comparison?.comparisonId && old.error === row.error &&
           JSON.stringify(old.tree) === JSON.stringify(row.tree)) continue
       tracked.set(id, row)
@@ -403,10 +476,17 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     const before = activity
     activity = page.progress ? diffProgress(page.progress) : ""
     if (resetSeen && !pending) {
-      for (const id of tracked.keys()) if (!resetSeen.has(id)) { tracked.delete(id); changed = true }
+      for (const id of tracked.keys()) if (!resetSeen.has(id)) { tracked.delete(id); recovering.delete(id); changed = true }
       resetSeen = undefined
     }
-    const errors = page.errors.map(e => `${e.providerId}: ${e.message}`)
+    const failures = page.errors.filter(e => !comparisonStale(e))
+    if (failures.length !== page.errors.length) retryLegacy()
+    else if (!recovering.size && !pending) {
+      if (legacyRetry) task.cancel(legacyRetry)
+      legacyRetry = undefined
+      legacyFailures = 0
+    }
+    const errors = failures.map(e => `${e.providerId}: ${e.message}`)
     const retry = page.reset && !!(staleView || error)
     if (!changed && !retry && pending === enumerating && JSON.stringify(errors) === JSON.stringify(discoveryErrors)) {
       if (before !== activity) redraw()
@@ -415,7 +495,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     enumerating = pending
     discoveryErrors = errors
     retries.clear()
-    for (const e of page.errors) if (e.retryable) retries.set(e.providerId, () => client.track(mode, true))
+    for (const e of failures) if (e.retryable) retries.set(e.providerId, () => client.track(mode, true))
     trees = Array.from(tracked.values(), row => row.tree)
     providers = trees.flatMap(t => t.provider && (!t.availability || t.availability === "available") ? [t.provider] : [])
     if (activeId && (retry || !previous || previous !== tracked.get(activeId))) reconcileSelection()
@@ -429,7 +509,12 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   })
 
   function watch(next: Mode) {
+    intent = undefined
     if (mode !== next) {
+      recovering.clear()
+      if (legacyRetry) task.cancel(legacyRetry)
+      legacyRetry = undefined
+      legacyFailures = 0
       // Keep the hierarchy while the new mode warms, never its old handles.
       for (const [id, row] of tracked) tracked.set(id, { tree: row.tree })
       resetSeen = undefined
@@ -442,8 +527,9 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     client.track(mode)
   }
 
-  function refresh(anchor?: Anchor, resume?: Anchor, recover = true, root = anchor?.worktreeId, path = anchor?.path, discardedPath?: string) {
-    if (recover && !anchor) controls.close()
+  function refresh(anchor?: Anchor, resume?: Anchor, root = anchor?.worktreeId, path = anchor?.path, discardedPath?: string) {
+    if (!anchor) controls.close()
+    intent = undefined
     requested = anchor
     draft = resume
     if (anchor) mode = anchor.mode
@@ -476,11 +562,17 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       discovering.add(providerId)
       retries.delete(providerId)
       redraw()
-      task.defer(async () => {
+      let failuresInRow = 0
+      async function list() {
+        if (epoch !== discovery) return
         const result = await client.call("worktrees", { providerId }).catch(reason => ({
-          worktrees: [], errors: [{ message: String(reason) }],
+          worktrees: [], errors: [{ message: String(reason), stale: comparisonStale(reason) }],
         }))
         if (epoch !== discovery) return
+        if (result.errors?.some(e => comparisonStale(e) || ("stale" in e && e.stale))) {
+          task.delay(delay(failuresInRow++), list)
+          return
+        }
         discovering.delete(providerId)
         const errors = (result.errors ?? []).map(e => `${providerId}: ${e.message}`)
         for (const [key, owner] of owners) if (owner === providerId) {
@@ -523,11 +615,14 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
             loading = false
             error = "Original worktree unavailable"
             redraw()
-          } else job(current => restore(match, current), recover)
+          } else job(current => restore(match, current))
         }
-      })
+      }
+      task.defer(list)
     }
-    task.defer(async () => {
+    let attempts = 0
+    async function enumerate() {
+      if (epoch !== discovery) return
       try {
         const { providerIds } = await client.call("providers", {})
         if (epoch !== discovery) return
@@ -537,12 +632,14 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
         if (root) error = "Original worktree unavailable"
       } catch (reason) {
         if (epoch !== discovery) return
+        if (comparisonStale(reason)) { task.delay(delay(attempts++), enumerate); return }
         enumerating = false
         discoveryErrors = [String(reason)]
       }
       loading = false
       redraw()
-    })
+    }
+    task.defer(enumerate)
     function merge(providerId: string, entries: Worktree[], errors: string[]) {
       const descriptors = new Map<string, ProviderInfo>()
       for (const entry of entries) {
@@ -602,24 +699,31 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   }
 
   function expand(hunk: ContextHunk, side: "above" | "below") {
-    if (loading || reading || staleView || !view.hunks.includes(hunk)) return
+    if (loading || reading || staleView || intent || !view.hunks.includes(hunk)) return
     const key = hunk[`${side}Key`]
     const step = expansionStep(hunk, side)
     if (step <= 0) return
     const count = nextExpansion(view, settings, key, side, step)
     expanding = `${key}:${side}`
-    job(async current => {
-      let patch = expanded
-      if (width <= count) {
-        const result = await client.call("diff", { comparisonId: comparison!.comparisonId, path: file!.path, context: count + 1 })
-        if (!current()) return
-        if (result.truncated || result.binary) throw new Error("More context is unavailable for this file.")
-        patch = result.patch
-      }
-      project(patch, { ...settings, [key]: { ...settings[key], [side]: count } })
-      width = Math.max(width, count + 1)
-      prefs.Set({ ...prefs.Get(), context: Math.max(prefs.Get().context || 3, count) })
-    }, false)
+    intent = { key, side, count }
+    job(applyExpansion)
+  }
+
+  async function applyExpansion(current: () => boolean) {
+    if (!intent || !target || !comparison || !file) return
+    const { key, side, count } = intent
+    if (!view.hunks.some(h => h[`${side}Key`] === key)) { intent = undefined; return }
+    let patch = expanded
+    if (width <= count) {
+      const result = await client.call("diff", { comparisonId: comparison.comparisonId, path: file.path, context: count + 1 })
+      if (!current()) return
+      if (result.truncated || result.binary) throw new Error("More context is unavailable for this file.")
+      patch = result.patch
+    }
+    project(patch, { ...settings, [key]: { ...settings[key], [side]: count } })
+    width = Math.max(width, count + 1)
+    prefs.Set({ ...prefs.Get(), context: Math.max(prefs.Get().context || 3, count) })
+    intent = undefined
   }
 
   let selectionRevision = 0
@@ -733,8 +837,17 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       const step = expansionStep(h, side)
       if (step <= 0) return
       const active = expanding === `${h[`${side}Key`]}:${side}`
-      return ui.button({ text: active ? `Loading ${side}…` : `${side === "above" ? "↑" : "↓"} Expand ${side} · ${step} lines`,
-        variant: "ghost-muted", size: "small", disabled: loading || !!reading, onPress: () => expand(h, side) })
+      const label = active ? `Loading ${side}…` : `${side === "above" ? "↑" : "↓"} Expand ${side} · ${step} lines`
+      const disabled = loading || !!reading || !!intent
+      const href = `expand:${side}`
+      const activate = () => { if (!disabled) expand(h, side) }
+      // Rich links keep the draft editor focused on pointer down. The frame
+      // supplies keyboard and accessibility activation for the same action.
+      return ui.frame({ role: "button", label, focusable: !disabled, disabled, onPress: activate,
+        h: 24, w: "full", center: true, hover: disabled ? undefined : "surface-hover", radius: 4 }, [
+        ui.rich([{ text: label, ...(disabled ? {} : { href }) }], { size: 12, color: disabled ? "text-weaker" : "text-weak",
+          textAlign: "center", noWrap: true, onLink: event => { if (event.href === href) activate() } }),
+      ])
     }
     const displayed = rows.flatMap((line, row) => {
       if (!visible(line)) return []
@@ -788,6 +901,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       if (mode === value || !supported(value)) return
       // The tree reloads expanded roots by mode; keep the provider inventory in place.
       generation++
+      intent = undefined
       controls.close()
       file = tree = target = comparison = draft = requested = undefined
       files = []
@@ -839,7 +953,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
             ui.text(`−${rows.filter(r => r.kind === "delete").length}`, { size: 12, color: "status-danger" })] : []),
         ]))
       }
-      if (loading && !expanding) return main
+      if (loading && !target) return main
       const location = !id && draft && target ? locateAnchor(draft, target, rows) : undefined
       if (target) {
         if (staleView) main.push(note(`Stale · ${staleView} Showing the original snapshot.`))
@@ -893,7 +1007,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       return listings ? progressText({ stage: "loading", ...listings }) : ""
     }
     const progress = footerProgress()
-    nodes.push(narrow ? ui.col({ grow: 1, minH: 0 }, panes) : ui.row({ grow: 1, minH: 0 }, panes),
+    nodes.push(narrow ? ui.col({ key: "review-panes", grow: 1, minH: 0 }, panes) : ui.row({ key: "review-panes", grow: 1, minH: 0 }, panes),
       ui.divider({}), ui.frame({ ...immediate, key: "review-footer", direction: "row", instantChanges: true, hoverTransition: "instant",
         px: narrow ? 6 : 12, py: 6, gap: 6, align: "center", shrink: false }, [
         ui.text(currentMode?.[2] || mode, { size: 10, color: "text-weak", grow: 1, minW: 0, wrap: true }),
@@ -911,6 +1025,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     },
     reveal(anchor: Anchor) {
       navigate()
+      intent = undefined
       draft = undefined
       requested = anchor
       if (target && !locateAnchor(anchor, target, rows).stale) {

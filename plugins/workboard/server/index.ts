@@ -6,8 +6,8 @@ import { autoOpen, autoOpenDirectory, pluginDataDir, registryOptions } from "./c
 import { Workboard, agentInputs, inputs } from "./rpc.ts"
 import { createStore } from "./store.ts"
 import { observations } from "./observations.ts"
-import { createRegistry, ProviderError } from "./vcs/index.ts"
-import { reviewCache } from "./review-cache.ts"
+import { ProviderError } from "./vcs/index.ts"
+import { attachReview } from "./review-service.ts"
 import { recovery, WorkboardError, type Failure } from "./errors.ts"
 
 const descriptions = {
@@ -27,7 +27,8 @@ export default Plugin.define({
   async setup(ctx) {
     const guidance = await readFile(new URL("./guidance.md", import.meta.url), "utf8")
     const lifetime = new AbortController()
-    const store = createStore(pluginDataDir())
+    const directory = pluginDataDir()
+    const store = createStore(directory)
     const roots = async () => {
       const directories = new Set<string>([ctx.location.directory, ctx.location.project.canonical])
       let cursor: string | undefined
@@ -38,16 +39,14 @@ export default Plugin.define({
       } while (cursor)
       return [...directories]
     }
-    const provider = createRegistry({ ...registryOptions, roots, gitRoots: store.gitRoots, migrate: store.migrate,
-      comparisonOwners: store.comparisonOwners })
+    const { registry, provider, cache, prefix, detach } = attachReview(directory, registryOptions, roots)
     const registrations: { dispose(): Promise<void> }[] = []
-    const cache = reviewCache(provider, [...new Set([...provider.providerIds, ...store.savedProviders()])])
     let timer: ReturnType<typeof setInterval> | undefined
     async function cleanup() {
       lifetime.abort()
       clearInterval(timer)
       try {
-        await cache.close()
+        await detach()
         await Promise.all(registrations.reverse().map(registration => registration.dispose()))
       } finally {
         store.close()
@@ -55,14 +54,14 @@ export default Plugin.define({
     }
 
     try {
-      const observeHistory = observations(ctx, store.visits, provider, lifetime.signal, registryOptions.git)
+      const observeHistory = observations(ctx, store.visits, registry, lifetime.signal, registryOptions.git)
       let reviewRevision = "0"
       let after = store.watermark()
       let noticeSeq = store.latestNotice()
       function client(actor: Actor, signal: AbortSignal): Client {
         return {
           storageInfo: async () => ({ ...store.storageInfo(), tracking: true, ...(autoOpen && { autoOpen }), ...(autoOpenDirectory && { autoOpenDirectory }) }),
-          track: async input => cache.track(input),
+          track: async input => cache.track({ ...input, clientId: prefix + input.clientId }),
           links: async input => store.links(input),
           observeHistory,
           uploadAttachment: async input => store.uploadAttachment(input),
@@ -77,7 +76,7 @@ export default Plugin.define({
           reply: async input => store.reply(input, actor),
           setStatus: async input => store.setStatus(input, actor),
           describe: input => provider("provider.describe", input, signal),
-          providers: async () => ({ providerIds: [...new Set([...provider.providerIds, ...store.savedProviders()])] }),
+          providers: async () => ({ providerIds: [...new Set([...registry.providerIds, ...store.savedProviders()])] }),
           worktrees: async input => {
             const result = await provider("worktree.list", input, signal)
             await observeHistory.recover(result.worktrees)
@@ -88,7 +87,7 @@ export default Plugin.define({
           diff: input => provider("comparison.diff", input, signal),
           inspect: input => provider("file.inspect", input, signal),
           prepareDiscard: input => provider("file.prepareDiscard", input, signal),
-          discard: input => provider("file.discard", input, signal).finally(() => cache.refresh(input.worktreeId)),
+          discard: input => provider("file.discard", input, signal).finally(() => cache.refresh(input.worktreeId, input.path)),
         }
       }
 
@@ -160,6 +159,8 @@ export default Plugin.define({
         }
       }
       timer = setInterval(notify, 1000)
+      cache.listeners.add(notify)
+      lifetime.signal.addEventListener("abort", () => cache.listeners.delete(notify), { once: true })
       timer.unref()
       registrations.push(await ctx.session.hook("context", event => {
         event.system.push({ type: "text", text: guidance })

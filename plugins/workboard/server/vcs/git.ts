@@ -6,6 +6,8 @@ import { modes, type ChangedFile, type Comparison, type ComparisonInput, type Wo
 import type { Registry, GitOptions } from "./index.ts"
 import { ProviderError, run } from "./process.ts"
 import { reviewPath } from "./paths.ts"
+import type { Progress } from "./batch.ts"
+import type { patchIndex } from "./patch-index.ts"
 
 const hash = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex")
 const stale = () => new ProviderError("COMPARISON_STALE", "Resolve this comparison again")
@@ -73,7 +75,8 @@ function parseFiles(names: string, stats: string, untracked: Set<string>) {
   const files: ChangedFile[] = []
   let j = 0
   for (let i = 0; fields[i];) {
-    const status = statuses[fields[i++][0]]
+    const raw = fields[i++]
+    const status = statuses[raw.slice(raw.lastIndexOf(" ") + 1)[0]]
     const moved = status === "renamed" || status === "copied"
     const oldPath = moved ? fields[i++] : undefined
     const path = fields[i++]
@@ -82,6 +85,7 @@ function parseFiles(names: string, stats: string, untracked: Set<string>) {
     const binary = added === "-"
     files.push({
       path,
+      fingerprint: raw,
       ...(oldPath !== undefined && { oldPath }),
       status: status === "added" && untracked.has(path) ? "untracked" : status,
       binary,
@@ -91,10 +95,69 @@ function parseFiles(names: string, stats: string, untracked: Set<string>) {
   return files
 }
 
-type Warm = {
+type Warm = Pick<ReturnType<ReturnType<typeof patchIndex>["begin"]>, "save" | "reuse"> & {
   previous?: string
+  hints?: ReadonlySet<string>
+  changed?: Progress
   publish(comparison: Comparison, files: ChangedFile[]): void
-  patch(path: string, context: number, patch: string, binary: boolean, truncated?: boolean): void
+}
+
+// Match the NUL-delimited raw records, never the quoted patch headers. Hunk
+// content has a prefix, so only a new file can start a line with `diff --git `.
+function splitPatches(files: ChangedFile[], limit: number, save: Warm["save"]) {
+  const marker = Buffer.from("\ndiff --git ")
+  let tail = Buffer.alloc(0), size = 0, index = 0, header = true, second = false
+  let chunks: Buffer[] = []
+  function append(part: Buffer) {
+    size += part.length
+    if (size <= limit) chunks.push(part)
+    else chunks = []
+  }
+  function finish() {
+    const file = files[index]
+    if (!file) throw stale()
+    // A type change is emitted as a deletion followed by an addition.
+    if (!second && file.fingerprint!.endsWith(" T")) { second = true; return }
+    const truncated = size > limit
+    const patch = truncated ? "" : Buffer.concat(chunks).toString("utf8")
+    if (!truncated && !patch.startsWith("diff --git ")) throw stale()
+    save(file, { format: "unified", patch, binary: !!file.binary, truncated })
+    index++; second = false; chunks = []; size = 0
+  }
+  return {
+    consume(chunk: Uint8Array) {
+      let data = Buffer.concat([tail, chunk])
+      if (header) {
+        const end = data.indexOf("\0\0")
+        if (end < 0) {
+          if (data.length > limit) throw new ProviderError("OUTPUT_LIMIT", "Git metadata too large")
+          tail = data; return
+        }
+        const raw = data.toString("utf8", 0, end).split("\0")
+        let i = 0
+        for (const file of files) {
+          if (!file.fingerprint!.endsWith(`:${raw[i++]}`) || (file.oldPath && raw[i++] !== file.oldPath) || raw[i++] !== file.path) throw stale()
+        }
+        if (i !== raw.length) throw stale()
+        header = false
+        data = data.subarray(end + 2)
+      }
+      let start = 0
+      for (let at = data.indexOf(marker); at >= 0; at = data.indexOf(marker, start)) {
+        append(data.subarray(start, at + 1))
+        finish()
+        start = at + 1
+      }
+      const cut = Math.max(start, data.length - marker.length + 1)
+      append(data.subarray(start, cut))
+      tail = Buffer.from(data.subarray(cut))
+    },
+    end() {
+      if (header) throw stale()
+      append(tail); finish()
+      if (index !== files.length) throw stale()
+    },
+  }
 }
 
 export function gitProvider(options: GitOptions) {
@@ -102,13 +165,15 @@ export function gitProvider(options: GitOptions) {
   const comparisons = new Map<string, ComparisonInput>()
 
   function client(directory: string, signal?: AbortSignal, env?: Record<string, string>) {
-    return async (args: string[], accept?: number[]) => {
+    return async (args: string[], accept?: number[], consume?: (chunk: Uint8Array) => void, stdin?: string) => {
       const { stdout, status } = await run(
         [...(options.git ?? gitCommand), "--literal-pathspecs", "-C", directory, ...args],
         {
           ...options,
           signal,
           accept,
+          consume,
+          stdin,
           env: { GIT_OPTIONAL_LOCKS: "0", ...env },
         },
       )
@@ -166,6 +231,8 @@ export function gitProvider(options: GitOptions) {
     const tree = trees.get(input.worktreeId)
     if (!tree || tree.repositoryId !== input.repositoryId) throw stale()
     const { root } = tree
+    const allowed = (path: string) => reviewPath(path) && !(options.dataDirectory &&
+      (join(root, path) === options.dataDirectory || join(root, path).startsWith(options.dataDirectory + "/")))
     const ids = await inspect(root, signal)
     if (ids?.worktreeId !== input.worktreeId) throw stale()
     const git = client(root, signal)
@@ -219,9 +286,9 @@ export function gitProvider(options: GitOptions) {
         if (mode === "unstaged") baseRevision = from = await isolated(["write-tree"])
         if (mode !== "staged") {
           const paths = await isolated(["ls-files", "-z", "--others", "--exclude-standard"])
-          for (const path of paths.split("\0")) if (reviewPath(path)) untracked.add(path)
+          for (const path of paths.split("\0")) if (allowed(path)) untracked.add(path)
           const tracked = await isolated(["ls-files", "-z", "--modified", "--deleted", "--deduplicate"])
-          const selected = [...new Set([...tracked.split("\0").filter(reviewPath), ...untracked])]
+          const selected = [...new Set([...tracked.split("\0").filter(allowed), ...untracked])]
           if (selected.length) {
             const file = join(temp, "paths")
             await Bun.write(file, selected.join("\0") + "\0")
@@ -235,61 +302,60 @@ export function gitProvider(options: GitOptions) {
       if (expected && expected !== comparisonId) throw stale()
       const comparison = { comparisonId, snapshotId, mode, baseRevision, headRevision }
       if (warm?.previous === snapshotId) return comparison
+      warm?.changed?.()
       if (!expected && !warm) {
         comparisons.set(comparisonId, { ...input })
         if (comparisons.size > 512) comparisons.delete(comparisons.keys().next().value!)
         return comparison
       }
       const args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", from, to]
-      const names = await isolated([...args, "--name-status", "-z", "--"])
+      const names = await isolated([...args, "--raw", "--no-abbrev", "-z", "--"])
       const stats = await isolated([...args, "--numstat", "-z", "--"])
-      const files = parseFiles(names, stats, untracked).filter(file => reviewPath(file.path) && (!file.oldPath || reviewPath(file.oldPath)))
+      const all = parseFiles(names, stats, untracked)
+      const files = all.filter(file => allowed(file.path) && (!file.oldPath || allowed(file.oldPath)))
       if (warm) {
-        // Keep one frozen pair of trees alive for the entire scan. Raw -z records
-        // identify patches without interpreting quoted or newline-bearing paths.
-        async function batch(group: ChangedFile[], context: number): Promise<void> {
-          const paths = group.flatMap(f => f.oldPath ? [f.oldPath, f.path] : [f.path])
-          let output: string
-          try {
-            output = await isolated([...args, "--raw", "-z", "--patch", `--unified=${context}`, "--", ...paths])
-          } catch (error) {
-            if (!(error instanceof ProviderError) || error.code !== "OUTPUT_LIMIT") throw error
-            if (group.length === 1) {
-              warm!.patch(group[0].path, context, "", !!group[0].binary, true)
-              return
-            }
-            const middle = Math.floor(group.length / 2)
-            await batch(group.slice(0, middle), context)
-            return batch(group.slice(middle), context)
+        // Full object IDs and modes catch coalesced edits, staging and rename
+        // partners even if the watcher reported only one of the affected paths.
+        // Ask once for the diff drivers of all affected paths. A custom
+        // function pattern cannot be reconstructed from a cropped patch.
+        const defaults = new Set<string>()
+        if (files.length) {
+          const paths = files.map(file => file.oldPath ?? file.path)
+          const config = await isolated(["config", "--get-regexp", "^(core\\.(abbrev|quotepath)|diff\\.(algorithm|indentheuristic|mnemonicprefix|noprefix|srcprefix|dstprefix|interhunkcontext|.*\\.(xfuncname|funcname|binary)))$"], [1])
+          const attrs = (await isolated(["check-attr", "-z", "--stdin", "diff"], undefined, undefined,
+            paths.join("\0") + "\0")).split("\0")
+          for (let i = 0; i < paths.length; i++) {
+            if (attrs[3 * i] !== paths[i] || attrs[3 * i + 1] !== "diff") throw stale()
+            const driver = attrs[3 * i + 2]
+            if (["unspecified", "set"].includes(driver)) defaults.add(files[i].path)
+            files[i].fingerprint = `${hash(config, driver)}:${files[i].fingerprint}`
           }
-          const end = output.indexOf("\0\0")
-          if (end < 0) throw stale()
-          const raw = output.slice(0, end).split("\0")
-          const patches = output.slice(end + 2).split(/(?=^diff --git )/m)
-          const lookup = new Map(group.map(file => [file.path, file]))
-          let i = 0
-          for (const patch of patches) {
-            const rename = / [RC]\d+$/.test(raw[i++])
-            const oldPath = rename ? raw[i++] : undefined
-            const path = raw[i++]
-            const file = lookup.get(path)
-            if (!file || oldPath !== file.oldPath) throw stale()
-            lookup.delete(path)
-            warm!.patch(path, context, patch.endsWith("\n") ? patch : patch + "\n", !!file.binary)
-          }
-          if (lookup.size || i !== raw.length) throw stale()
         }
-        for (let i = 0; i < files.length; i += 32) {
-          const group = files.slice(i, i + 32)
-          await batch(group, 3)
-          const text = group.filter(f => !f.binary)
-          if (text.length) await batch(text, 4)
+        const pending = files.filter(file => !warm.reuse(file))
+        const total = warm.previous ? pending.length : files.length
+        let done = total - pending.length
+        warm.changed?.(done, total)
+        const bulk = pending.length === all.length && !warm.hints?.size
+        for (let i = 0; i < pending.length;) {
+          const group = bulk ? pending : pending.slice(i, i + 20)
+          const paths = bulk ? [] : group.flatMap(f => f.oldPath ? [f.oldPath, f.path] : [f.path])
+          const stream = splitPatches(group, options.maxBytes ?? 16 * 1024 * 1024, (file, diff) => {
+            signal?.throwIfAborted()
+            warm.save(file, diff, true, defaults.has(file.path))
+            warm.changed?.(++done, total)
+          })
+          await isolated([...args, "--raw", "--no-abbrev", "-z", "--patch", "--unified=4", "--", ...paths], undefined, stream.consume)
+          stream.end()
+          i += group.length
         }
         if ((await inspect(root, signal))?.worktreeId !== input.worktreeId) throw stale()
         warm.publish(comparison, files)
         return comparison
       }
-      if (!diff) return { files }
+      if (!diff) {
+        for (const file of files) delete file.fingerprint
+        return { files }
+      }
       const file = files.find((item) => item.path === diff.path)
       if (!file || !Number.isSafeInteger(diff.context) || diff.context < 0 || diff.context > 1_000_000) {
         throw new ProviderError("INVALID_PARAMS", "Invalid comparison path or context")

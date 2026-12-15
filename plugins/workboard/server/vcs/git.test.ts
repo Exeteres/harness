@@ -1,9 +1,11 @@
 import { afterEach, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { Database } from "bun:sqlite"
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createRegistry } from "./index.ts"
 import { createStore } from "../store.ts"
+import { contextView } from "../../review/context.ts"
 
 const dirs: string[] = []
 afterEach(() => {
@@ -72,6 +74,167 @@ test("Uncommitted sees same-size racy edits on first and repeated reads without 
     expect((await provider("comparison.diff", { ...comparison, path: "original", context: 3 })).patch).toContain("-two\n+six")
     expect(source()).toEqual(before)
   }
+})
+
+test("projected and displayed hunk labels match native Git across split and independent changes", async () => {
+  const { directory, git, write } = fixture()
+  const rows = Array.from({ length: 42 }, (_, i) => `line${String(i + 1).padStart(2, "0")}`)
+  rows[29] = "    indented"
+  rows[28] = "$section   "
+  write("context.txt", rows.join("\n") + "\n")
+  write(".gitattributes", "special.txt diff=sections\n")
+  git("config", "diff.sections.xfuncname", "^SECTION.*$")
+  write("special.txt", ["SECTION first", ...rows].join("\n") + "\n")
+  git("add", ".")
+  git("commit", "-m", "sections")
+  for (const n of [9, 18, 34]) rows[n - 1] = `change${n}`
+  write("context.txt", rows.join("\n") + "\n")
+  write("special.txt", ["SECTION first", ...rows].join("\n") + "\n")
+  const registry = createRegistry()
+  const { worktrees: [tree] } = await registry("worktree.list", { directory })
+  const { comparison } = (await registry.warm(tree, "working", undefined, new AbortController().signal))!
+  const read = async (path: string, context: number) => (await registry("comparison.diff", { ...comparison, path, context })).patch
+  const probe = await read("context.txt", 4), initial = await read("context.txt", 3)
+  const native = git("diff", "-U3", "HEAD", "--", "context.txt")
+  expect(probe).toBe(git("diff", "-U4", "HEAD", "--", "context.txt"))
+  expect(native).toContain("@@ -6,7 +6,7 @@ line05")
+  expect(native).toContain("@@ -15,7 +15,7 @@ line14")
+  expect(initial).toBe(native)
+  expect(contextView(initial, probe).diff).toBe(native.trimEnd())
+  const special = await read("special.txt", 4), projected = await read("special.txt", 3)
+  expect(special).toContain("@@ SECTION first")
+  expect(projected).not.toContain("@@ line")
+  expect(contextView(projected, special, { "delete:10:": { above: 4 } }).diff).toContain("@@ SECTION first")
+  registry.release(comparison.comparisonId)
+})
+
+test("one path hint reconciles missed same-size and newly dirty tracked files without mixing snapshots", async () => {
+  const { directory, git, write } = fixture()
+  const log = join(tmpdir(), `workboard-${crypto.randomUUID()}`)
+  dirs.push(log)
+  for (const name of ["a", "b", "c", "d"]) write(name, `${name}0\n`)
+  git("add", ".")
+  git("commit", "-m", "tracked")
+  const registry = createRegistry({ git: ["sh", "-c", 'printf "%s\\n" "$*" >> "$0"; exec git "$@"', log] })
+  const { worktrees: [tree] } = await registry("worktree.list", { directory })
+  const patches = () => readFileSync(log, "utf8").split("\n").filter(line => line.includes("--patch")).map(line => line.split(" -- ")[1] ?? "bulk")
+  const warm = (previous?: string) => registry.warm(tree, "all", previous, new AbortController().signal, undefined, previous ? new Set(["a"]) : undefined)
+  const read = async (comparisonId: string, path: string, context = 3) => (await registry("comparison.diff", { comparisonId, path, context })).patch
+  for (const name of ["a", "b", "d"]) write(name, `${name}1\n`)
+  const first = (await warm())!.comparison
+  write("a", "a1\n")
+  expect(await warm(first.snapshotId)).toBeUndefined()
+  expect(patches()).toEqual(["bulk"])
+  for (const name of ["a", "b", "c"]) write(name, `${name}2\n`)
+  const next = (await warm(first.snapshotId))!.comparison
+  expect(next.snapshotId).not.toBe(first.snapshotId)
+  expect(patches()).toEqual(["bulk", "a b c"])
+  for (const context of [3, 4]) {
+    expect(await read(first.comparisonId, "b", context)).toContain("+b1")
+    for (const name of ["a", "b", "c", "d"]) expect(await read(next.comparisonId, name, context)).toContain(`+${name}${name === "d" ? 1 : 2}`)
+  }
+  registry.release(first.comparisonId)
+  await expect(read(first.comparisonId, "b")).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+  write("a", "a3\n")
+  const last = (await warm(next.snapshotId))!.comparison
+  expect(await read(last.comparisonId, "a")).toContain("+a3")
+  expect(await read(next.comparisonId, "a")).toContain("+a2")
+  expect(await read(last.comparisonId, "b")).toContain("+b2")
+  expect(patches()).toEqual(["bulk", "a b c", "a"])
+  registry.release(next.comparisonId)
+  registry.release(last.comparisonId)
+})
+
+test("one streaming patch per snapshot, then only changed objects even across missed hints and staging", async () => {
+  const { directory, git, write } = fixture()
+  const log = join(tmpdir(), `workboard-${crypto.randomUUID()}`)
+  dirs.push(log)
+  const registry = createRegistry({ git: ["sh", "-c", 'printf "%s\\n" "$*" >> "$0"; exec git "$@"', log] })
+  const { worktrees: [tree] } = await registry("worktree.list", { directory })
+  const patches = () => readFileSync(log, "utf8").split("\n").filter(line => line.includes("--patch"))
+  const signal = new AbortController().signal
+  const warm = (previous?: string) => registry.warm(tree, "working", previous, signal, undefined, previous ? new Set(["f2"]) : undefined)
+  for (let i = 0; i < 75; i++) write(`f${i}`, `value ${i}\ndiff --git misleading header\n`)
+  const first = (await warm())!
+  expect(patches()).toHaveLength(1)
+  expect(patches()[0]).toEndWith("--unified=4 --")
+  write("f2", "other 2\ndiff --git misleading header\n")
+  git("add", "f2")
+  write("f3", "missed\n")
+  rmSync(join(directory, "f1"))
+  const next = (await warm(first.comparison.snapshotId))!
+  expect(patches()).toHaveLength(2)
+  expect(patches()[1]).toEndWith("-- f2 f3")
+  expect(next.files).toHaveLength(74)
+  registry.release(first.comparison.comparisonId)
+  for (const file of next.files) for (const context of [3, 4]) {
+    const diff = await registry("comparison.diff", { comparisonId: next.comparison.comparisonId, path: file.path, context })
+    expect(diff.patch).toContain("+" + readFileSync(join(directory, file.path), "utf8").split("\n")[0])
+  }
+  expect(await warm(next.comparison.snapshotId)).toBeUndefined()
+  expect(patches()).toHaveLength(2)
+  registry.release(next.comparison.comparisonId)
+})
+
+test("restart validates Git bodies independently, including silent edits, corruption, modes and config", async () => {
+  const { directory, write, git } = fixture()
+  const dataDirectory = mkdtempSync(join(tmpdir(), "workboard-checkpoint-"))
+  dirs.push(dataDirectory)
+  const log = join(dataDirectory, "invocations")
+  const command = ["sh", "-c", 'printf "%s\\n" "$*" >> "$0"; exec git "$@"', log]
+  const patches = () => readFileSync(log, "utf8").split("\n").filter(line => line.includes("--patch")).map(line => line.split(" -- ")[1] ?? "bulk")
+  let prior: string | undefined
+  async function restart(mode: "working" | "all" = "working", maxBytes?: number) {
+    const registry = createRegistry({ git: command, dataDirectory, maxBytes })
+    const { worktrees: [tree] } = await registry("worktree.list", { directory })
+    const { comparison, files } = (await registry.warm(tree, mode, undefined, new AbortController().signal))!
+    const read = (comparisonId: string, path: string, context: number) => registry("comparison.diff", { comparisonId, path, context })
+    if (prior) await expect(read(prior, "original", 3)).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+    prior = comparison.comparisonId
+    for (const { path } of files) for (const context of [3, 4]) {
+      expect((await read(prior, path, context)).patch).toContain(`+${readFileSync(join(directory, path), "utf8")}`)
+    }
+    registry.release(prior)
+    return comparison.snapshotId
+  }
+  write("a", "a0\n")
+  write("b", "b0\n")
+  git("add", ".")
+  git("commit", "-m", "tracked")
+  write("original", "edited\n")
+  write("a", "a1\n")
+  write("b", "b1\n")
+  const first = await restart()
+  expect(await restart()).toBe(first)
+  expect(patches()).toEqual(["bulk"])
+  write("a", "a2\n")
+  expect(await restart()).not.toBe(first)
+  expect(patches()).toEqual(["bulk", "a"])
+  const db = new Database(join(dataDirectory, "review-patches-v1.sqlite"))
+  db.run("UPDATE bodies SET probe='damaged' WHERE path='b'")
+  db.close()
+  await restart()
+  await restart()
+  expect(patches()).toEqual(["bulk", "a", "b"])
+  await restart("all")
+  await restart("working", 8192)
+  expect(patches()).toEqual(["bulk", "a", "b", "bulk", "bulk"])
+})
+
+test("an oversized patch does not truncate its neighbors or split a file type change", async () => {
+  const { directory, write } = fixture()
+  rmSync(join(directory, "original"))
+  symlinkSync("z", join(directory, "original"))
+  write("big", "x".repeat(200000))
+  write("z", "last\n")
+  const registry = createRegistry({ maxBytes: 4096 })
+  const { worktrees: [tree] } = await registry("worktree.list", { directory })
+  const { comparison } = (await registry.warm(tree, "working", undefined, new AbortController().signal))!
+  const read = (path: string) => registry("comparison.diff", { comparisonId: comparison.comparisonId, path, context: 4 })
+  expect((await read("big")).truncated).toBe(true)
+  expect((await read("original")).patch).toContain("+z")
+  expect((await read("z")).patch).toContain("+last")
+  registry.release(comparison.comparisonId)
 })
 
 test("Git warms both contexts from one snapshot including renamed, binary and unusual paths", async () => {

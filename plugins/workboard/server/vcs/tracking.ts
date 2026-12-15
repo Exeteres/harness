@@ -1,6 +1,7 @@
 import { watch, type FSWatcher } from "node:fs"
 import { lstat, readFile } from "node:fs/promises"
-import { dirname, isAbsolute, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
+import type { Progress } from "./batch.ts"
 import type { ChangedFile, Comparison, Mode, ProviderFailure, ProviderMethods, Worktree } from "../../shared/provider.ts"
 import { reviewPath } from "./paths.ts"
 import type { ReviewProgress } from "../../shared/rpc.ts"
@@ -10,7 +11,9 @@ type Scope = { tree: Worktree; mode: Mode; generation: number }
 type Listing = ProviderMethods["worktree.list"][1]
 type Diff = ProviderMethods["comparison.diff"][1]
 export type TrackedListing = { comparison: Comparison; files: ChangedFile[]; error?: string }
-type Warm = (tree: Worktree, mode: Mode, previous: string | undefined, signal: AbortSignal, changed?: () => void) => Promise<TrackedListing | undefined>
+type Warm = (tree: Worktree, mode: Mode, previous: string | undefined, signal: AbortSignal, changed?: Progress,
+  hints?: ReadonlySet<string>) => Promise<TrackedListing | undefined>
+type Changed = (path?: string) => void
 type Reads = {
   resolve: Read<"comparison.resolve">
   files: Read<"comparison.files">
@@ -28,6 +31,8 @@ type Monitor = { update(files: ChangedFile[]): void; close(): void }
 type Clock = { now(): number; after(ms: number, run: () => void): () => void }
 export type TrackingOptions = ({ warm: Warm } & Partial<Reads> | { warm?: undefined } & Reads) & {
   providerIds: readonly string[]
+  dataDirectory?: string
+  onProgress?: (listed: boolean) => void
   inventory(providerId: string, signal: AbortSignal): Promise<Listing>
   release?(comparisonId: string): void
   onEvent(event: TrackingEvent): void
@@ -36,7 +41,7 @@ export type TrackingOptions = ({ warm: Warm } & Partial<Reads> | { warm?: undefi
   inventoryMs?: number
   reconcileMs?: number
   debounceMs?: number
-  watch?: (tree: Worktree, changed: () => void) => Monitor | Promise<Monitor>
+  watch?: (tree: Worktree, changed: Changed) => Monitor | Promise<Monitor>
   clock?: Clock
 }
 
@@ -52,9 +57,10 @@ const system: Clock = {
 // Directory watches survive atomic saves. Never recursively enumerate a checkout:
 // watch the root, Git control directories and a bounded set of changed parents.
 // The staggered comparison pass also covers unwatched paths and dropped events.
-function monitors() {
+function monitors(directory?: string) {
+  const internal = (path: string) => directory && (path === directory || path.startsWith(directory + "/"))
   let count = 0
-  return async (tree: Worktree, changed: () => void): Promise<Monitor> => {
+  return async (tree: Worktree, changed: Changed): Promise<Monitor> => {
     const fixed = new Map<string, FSWatcher>(), parents = new Map<string, FSWatcher>()
     function drop(group: Map<string, FSWatcher>, path: string) {
       const handle = group.get(path)
@@ -64,11 +70,15 @@ function monitors() {
       handle.close()
     }
     function add(group: Map<string, FSWatcher>, path: string, metadata = false) {
-      if (count >= 2048 || fixed.has(path) || parents.has(path)) return
+      if (internal(path) || count >= 2048 || fixed.has(path) || parents.has(path)) return
       try {
         const handle = watch(path, { persistent: false, recursive: false }, (_, file) => {
+          if (file && internal(join(path, file))) return
           if (!file || (metadata ? /^(HEAD|index|packed-refs|commondir|gitdir|config|worktrees|refs)$/.test(file)
-            : file === ".git" || reviewPath(file))) changed()
+            : file === ".git" || reviewPath(file))) {
+            const hint = file && !metadata && relative(root, join(path, file))
+            changed(hint && reviewPath(hint) ? hint : undefined)
+          }
         })
         handle.on("error", () => { if (group.get(path) === handle) drop(group, path) })
         group.set(path, handle)
@@ -123,6 +133,8 @@ type Root = Scope & {
   due: number
   probe: boolean
   hinted?: boolean
+  paths?: Set<string>
+  broad?: boolean
   suspended?: boolean
 }
 type Source = { id: string; due: number; failures: number; running: boolean }
@@ -130,33 +142,46 @@ const backoff = (failures: number) => Math.min(60_000, 1000 * 2 ** Math.min(fail
 const identity = (tree: Worktree) => JSON.stringify([tree.provider?.id, tree.repositoryId, tree.nativeWorktreeId,
   tree.worktreeId, tree.root, tree.branch, tree.headRevision, tree.provider?.modes])
 
-// Count settled attempts within a wave. Superseded jobs keep their slot until
-// replaced; cancelled roots leave the denominator, and backoff is idle.
-function wave<T>(stage: ReviewProgress["stage"]) {
-  const pending = new Set<T>()
-  let done = 0
-  return {
-    add(item: T) { pending.add(item) },
-    finish(item: T, cancelled = false) {
-      if (pending.delete(item) && !cancelled) done++
-      if (!pending.size) done = 0
-    },
-    clear() { pending.clear(); done = 0 },
-    progress: () => pending.size ? { stage, done, total: done + pending.size } : undefined,
-  }
-}
-
 // One instance per active review scope. Consumers stage streamed values by
 // generation and retain the last complete snapshot separately on transient errors.
 export function createTracking(options: TrackingOptions) {
   const { onEvent, clock = system, context = 4, inventoryMs = 8_000, reconcileMs = 30_000,
-    debounceMs = 180, watch: observe = monitors() } = options
+    debounceMs = 180, watch: observe = monitors(options.dataDirectory) } = options
   const limit = Math.max(1, Math.min(16, Math.floor(options.concurrency || 4)))
   const sources: Source[] = [...new Set(options.providerIds)].map(id => ({ id, due: 0, failures: 0, running: false }))
   const roots = new Map<string, Root>()
   const jobs = new Set<Promise<void>>()
   const loading = new Set<Root>()
-  const indexing = wave<Source>("indexing"), changes = wave<Root>("loading")
+  const discovering = new Set<Source>(), changes = new Set<Root>()
+  const counts = new Map<Root, { done: number; total?: number }>()
+  function busy(root: Root, done = 0, total?: number) {
+    const idle = !changes.size && !discovering.size
+    const previous = counts.get(root)
+    changes.add(root)
+    counts.set(root, { done, total })
+    if (idle || previous?.done !== done || previous?.total !== total)
+      options.onProgress?.(previous?.total === undefined && total !== undefined && total > 0)
+  }
+  function settle(root: Root, cancelled = false) {
+    if (cancelled) counts.delete(root)
+    const active = changes.delete(root)
+    if (!changes.size && !discovering.size) counts.clear()
+    if (active) options.onProgress?.(false)
+  }
+  // Retain completed manifests until the last job in this cycle settles.
+  // A queued or unlisted root makes the global denominator unknown.
+  function progress(): ReviewProgress | undefined {
+    if (discovering.size) return { stage: "discovering", done: 0, total: 0 }
+    if (!changes.size) return
+    let done = 0, total = 0
+    for (const part of counts.values()) {
+      if (part.total === undefined) return { stage: "indexing", done: 0, total: 0 }
+      total += part.total
+      done += part.done
+    }
+    if (total && done === total) return { stage: "finalizing", done: 0, total: 0 }
+    return { stage: "indexing", done, total }
+  }
   const lifetime = new AbortController()
   let mode: Mode | undefined, sequence = 0, nextProbe = 0, probes = 0
   let cancel: (() => void) | undefined
@@ -173,6 +198,9 @@ export function createTracking(options: TrackingOptions) {
     root.controller?.abort()
     root.generation = ++sequence
     root.snapshot = undefined
+    if (changes.has(root)) busy(root)
+    root.paths = undefined
+    root.broad = false
     root.hinted = false
     root.probe = false
     root.due = due
@@ -181,11 +209,29 @@ export function createTracking(options: TrackingOptions) {
   }
 
   function remove(root: Root) {
-    changes.finish(root, true)
+    settle(root, true)
     roots.delete(root.tree.worktreeId)
     root.controller?.abort()
     root.monitor?.close()
     onEvent({ type: "remove", ...scope(root) })
+  }
+
+  function edit(root: Root, path?: string) {
+    if (!active(root) || root.suspended) return
+    if (root.snapshot && !root.failures) {
+      if (!path || !reviewPath(path)) root.broad = true
+      else if (!root.broad) {
+        root.paths ??= new Set()
+        root.paths.add(path)
+        if (root.paths.size > 64) root.broad = true
+      }
+      root.controller?.abort()
+      busy(root)
+      root.hinted = true
+      root.probe = true
+      root.due = clock.now() + debounceMs
+    } else invalidate(root, debounceMs)
+    wake()
   }
 
   async function discover(source: Source) {
@@ -210,7 +256,7 @@ export function createTracking(options: TrackingOptions) {
         // roots without treating a provider outage as a confirmed removal.
         if (!tree && errors.length) {
           root.suspended = true
-          changes.finish(root, true)
+          settle(root, true)
           root.controller?.abort()
           root.monitor?.close()
           root.monitor = undefined
@@ -236,7 +282,7 @@ export function createTracking(options: TrackingOptions) {
       }
     } finally {
       source.running = false
-      if (source.due === Infinity) indexing.finish(source)
+      if (source.due === Infinity) discovering.delete(source)
       source.due = Math.min(source.due, clock.now() + (source.failures ? backoff(source.failures) : inventoryMs))
     }
   }
@@ -251,15 +297,7 @@ export function createTracking(options: TrackingOptions) {
     let unpublished: string | undefined
     try {
       if (!root.monitor) {
-        const monitor = await observe(tree, () => {
-          if (!active(root) || root.suspended) return
-          if (root.probe && !root.failures) {
-            root.controller?.abort()
-            root.hinted = true
-            root.due = Math.min(root.due, clock.now() + debounceMs)
-          } else invalidate(root, debounceMs)
-          wake()
-        })
+        const monitor = await observe(tree, path => edit(root, path))
         if (!valid()) { monitor.close(); return }
         root.monitor = monitor
       }
@@ -269,7 +307,9 @@ export function createTracking(options: TrackingOptions) {
       if (options.warm) {
         // The registry owns pagination, provider probes and its bounded patch
         // cache. Undefined means the previous snapshot is still current.
-        listing = await options.warm(tree, mode, previous, signal, () => { if (valid()) changes.add(root) })
+        listing = await options.warm(tree, mode, previous, signal, (done, total) => {
+          if (valid()) busy(root, done, total)
+        }, root.broad || !root.paths ? undefined : new Set(root.paths))
         comparison = listing?.comparison
         unpublished = comparison?.comparisonId
       } else {
@@ -278,12 +318,13 @@ export function createTracking(options: TrackingOptions) {
       if (!valid()) return
       if (comparison && comparison.mode !== mode) throw new Error("Unexpected comparison mode")
       if (previous !== undefined && (!comparison || (!listing && comparison.snapshotId === previous))) {
+        if (changes.has(root)) counts.set(root, { done: 0, total: 0 })
         root.due = clock.now() + reconcileMs
         root.failures = 0
         return
       }
       if (!comparison) throw new Error("Missing initial comparison")
-      changes.add(root)
+      if (!changes.has(root)) busy(root)
       if (root.probe || root.failures) {
         root.generation = ++sequence
         root.probe = false
@@ -294,17 +335,20 @@ export function createTracking(options: TrackingOptions) {
       const result = listing ?? await options.files!({ comparisonId }, signal)
       if (!valid()) return
       const files = result.files.filter(file => reviewPath(file.path) && (!file.oldPath || reviewPath(file.oldPath)))
+      if (!listing) busy(root, 0, files.length)
       root.monitor.update(files)
       onEvent({ type: "files", ...scope(root), comparison, files })
       unpublished = undefined
       if (listing?.error) throw new Error(listing.error)
       let failed = false
+      let indexed = 0
       for (const { path } of listing ? [] : files) {
         if (!valid()) return
         try {
           const diff = await options.diff!({ comparisonId, path, context }, signal)
           if (!valid()) return
           onEvent({ type: "diff", ...scope(root), comparison, path, context, diff })
+          busy(root, ++indexed, files.length)
         } catch (error) {
           fail(error, path)
           failed = true
@@ -320,13 +364,20 @@ export function createTracking(options: TrackingOptions) {
       root.probe = true
       root.failures = 0
       root.due = clock.now() + reconcileMs
+      const total = counts.get(root)?.total ?? files.length
+      counts.set(root, { done: total, total })
       onEvent({ type: "complete", ...scope(root), comparison })
     } catch (error) {
       if (!valid()) return
+      if (changes.has(root)) counts.set(root, { done: 0, total: counts.get(root)?.total })
       root.due = clock.now() + backoff(++root.failures)
       fail(error)
     } finally {
-      if (valid()) changes.finish(root)
+      if (valid()) {
+        settle(root)
+        root.paths = undefined
+        root.broad = false
+      }
       if (unpublished) options.release?.(unpublished)
     }
   }
@@ -344,7 +395,6 @@ export function createTracking(options: TrackingOptions) {
     const now = clock.now()
     let next = Infinity, scans = sources.filter(source => source.running).length
     for (const source of sources) {
-      if (source.due <= now) indexing.add(source)
       if (source.running || scans >= 2) continue
       if (source.due > now) { next = Math.min(next, source.due); continue }
       source.running = true
@@ -352,14 +402,14 @@ export function createTracking(options: TrackingOptions) {
       scans++
       run(discover(source))
     }
-    const busy = new Map<string, number>()
+    const running = new Map<string, number>()
     for (const root of loading) {
-      busy.set(root.providerId, (busy.get(root.providerId) ?? 0) + 1)
+      running.set(root.providerId, (running.get(root.providerId) ?? 0) + 1)
     }
     for (const [id, root] of roots) {
-      if (!root.suspended && root.due <= now && (!root.probe || root.hinted || root.failures)) changes.add(root)
+      if (!root.suspended && root.due <= now && (!root.probe || root.hinted || root.failures) && !changes.has(root)) busy(root)
       if (loading.size >= limit) continue
-      const count = busy.get(root.providerId) ?? 0
+      const count = running.get(root.providerId) ?? 0
       if (root.suspended || root.controller || count >= 2) continue
       const background = root.probe && !root.hinted
       // Permit two probes together for batch-capable adapters, at most four
@@ -374,7 +424,7 @@ export function createTracking(options: TrackingOptions) {
       roots.delete(id)
       roots.set(id, root)
       loading.add(root)
-      busy.set(root.providerId, count + 1)
+      running.set(root.providerId, count + 1)
       root.due = Infinity
       root.controller = new AbortController()
       run(load(root, root.controller.signal).finally(() => {
@@ -382,26 +432,35 @@ export function createTracking(options: TrackingOptions) {
         loading.delete(root)
       }))
     }
+    if (!changes.size && !discovering.size) counts.clear()
     if (next !== Infinity) cancel = clock.after(Math.max(0, next - now), wake)
   }
 
   function setMode(value: Mode) {
     if (lifetime.signal.aborted || mode === value) return
     mode = value
-    indexing.clear()
+    discovering.clear()
     changes.clear()
+    counts.clear()
     for (const root of roots.values()) remove(root)
-    for (const source of sources) source.due = 0
+    for (const source of sources) { source.due = 0; discovering.add(source) }
     wake()
   }
-  function refresh(worktreeId?: string) {
+  function refresh(worktreeId?: string, path?: string) {
     if (worktreeId === undefined) {
-      for (const source of sources) source.due = 0
+      counts.clear()
+      changes.clear()
+      for (const source of sources) { source.due = 0; discovering.add(source) }
       for (const root of roots.values()) invalidate(root)
     } else {
       const root = roots.get(worktreeId)
+      if (root && path) return edit(root, path)
       if (root) invalidate(root)
     }
+    wake()
+  }
+  function rescan() {
+    for (const source of sources) if (source.id === "git" && !source.running) source.due = 0
     wake()
   }
   // A rejected registration cannot wait for the next inventory tick. Discard
@@ -416,8 +475,9 @@ export function createTracking(options: TrackingOptions) {
   }
   async function stop() {
     lifetime.abort()
-    indexing.clear()
+    discovering.clear()
     changes.clear()
+    counts.clear()
     cancel?.()
     for (const root of roots.values()) {
       root.controller?.abort()
@@ -426,5 +486,5 @@ export function createTracking(options: TrackingOptions) {
     roots.clear()
     await Promise.allSettled(jobs)
   }
-  return { start: setMode, setMode, refresh, retire, stop, progress: () => indexing.progress() ?? changes.progress() }
+  return { start: setMode, setMode, refresh, rescan, retire, stop, progress }
 }

@@ -14,7 +14,7 @@ function fixture(initial: Worktree[], overrides: Partial<TrackingOptions> = {}) 
   let now = 0, handle = 0
   const timers = new Map<number, { at: number; run: () => void }>()
   const calls: string[] = [], events: TrackingEvent[] = []
-  const watches = new Map<string, () => void>()
+  const watches = new Map<string, (path?: string) => void>()
   const state = { trees: initial, snapshot: "first", paths: ["src/a.ts", "b.ts"] }
   const clock = {
     now: () => now,
@@ -60,13 +60,13 @@ function fixture(initial: Worktree[], overrides: Partial<TrackingOptions> = {}) 
   }
 }
 
-test("progress counts settled providers then eligible roots, including queued jobs and excluding suspended work", async () => {
+test("discovery does not restart global progress when a late provider reports its mounted roots", async () => {
   const late = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
   const mounted = [tree("a"), tree("b"), tree("c")]
   const f = fixture([...mounted, tree("other", "two")], {
     concurrency: 1,
     async inventory(id) {
-      if (id === "two") { await late.promise; return { worktrees: [] } }
+      if (id === "two") { await late.promise; return { worktrees: [tree("other", "two")] } }
       return { worktrees: [...mounted, { ...tree("offline"), availability: "unavailable" }] }
     },
     async files({ comparisonId }) {
@@ -74,12 +74,87 @@ test("progress counts settled providers then eligible roots, including queued jo
       return { files: [] }
     },
   })
-  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 0, total: 2 })
+  expect(f.tracker.progress()).toEqual({ stage: "discovering", done: 0, total: 0 })
   await f.advance()
-  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 1, total: 2 })
+  expect(f.tracker.progress()).toEqual({ stage: "discovering", done: 0, total: 0 })
   late.resolve()
   await f.advance()
-  expect(f.tracker.progress()).toEqual({ stage: "loading", done: 1, total: 3 })
+  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 0, total: 0 })
+  finish.resolve()
+  await f.advance()
+  expect(f.tracker.progress()).toBeUndefined()
+  await f.tracker.stop()
+})
+
+test("one denominator spans slow pages, a queued root, deduplicated edits and periodic reconciliation", async () => {
+  const wait = Promise.withResolvers<void>(), probe = Promise.withResolvers<void>(), edit = Promise.withResolvers<void>()
+  const updates: string[][] = []
+  let edited = false
+  const f = fixture([tree("a"), tree("b"), tree("c")], { concurrency: 1, reconcileMs: 2000,
+    async warm(t, mode, previous, signal, progress, paths) {
+      if (paths) { updates.push([...paths]); edited = true; progress?.(0, 1); await edit.promise }
+      else if (previous) {
+        if (t.worktreeId !== "b") return
+        progress?.(0, 1)
+        await probe.promise
+      } else if (t.worktreeId === "b") {
+        progress?.(65, 130)
+        await wait.promise
+      }
+      signal.throwIfAborted()
+      return { files: [], comparison: { mode, comparisonId: t.worktreeId, snapshotId: edited ? "second" : "first",
+        baseRevision: null, headRevision: null } }
+    },
+  })
+  await f.advance()
+  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 0, total: 0 })
+  wait.resolve()
+  await f.advance()
+  expect(f.tracker.progress()).toBeUndefined()
+  for (const path of ["a", "a", "b"]) f.watches.get("/fixtures/a")!(path)
+  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 0, total: 0 })
+  await f.advance(180)
+  expect(updates).toEqual([["a", "b"]])
+  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 0, total: 1 })
+  edit.resolve()
+  await f.advance()
+  expect(f.tracker.progress()).toBeUndefined()
+  await f.advance(1820)
+  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 0, total: 1 })
+  probe.resolve()
+  await f.advance()
+  expect(f.tracker.progress()).toBeUndefined()
+  await f.tracker.stop()
+})
+
+test("uneven cross-provider manifests count actual indexed files, not roots or pages", async () => {
+  const list = Promise.withResolvers<void>(), page = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+  const sizes = [1, 1, 7, 39, 320, 740]
+  const trees = sizes.map((_, i) => tree(String(i), i < 3 ? "one" : "two"))
+  const f = fixture([...trees, { ...tree("offline"), availability: "unavailable" }], {
+    async warm(t, mode, _, signal, progress) {
+      const total = sizes[Number(t.worktreeId)]
+      if (total === 740) {
+        await list.promise
+        progress?.(0, total)
+        await page.promise
+        progress?.(64, total)
+        await finish.promise
+      }
+      signal.throwIfAborted()
+      return { files: Array.from({ length: total }, (_, i) => ({ path: String(i), status: "added" as const })),
+        comparison: { mode, comparisonId: t.worktreeId, snapshotId: "s", baseRevision: null, headRevision: null } }
+    },
+  })
+  await f.advance()
+  expect(f.complete()).toHaveLength(5)
+  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 0, total: 0 })
+  list.resolve()
+  await f.advance()
+  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 368, total: 1108 })
+  page.resolve()
+  await f.advance()
+  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 432, total: 1108 })
   finish.resolve()
   await f.advance()
   expect(f.tracker.progress()).toBeUndefined()
@@ -97,7 +172,7 @@ test("a failed read settles before backoff; a retry is active only until cancell
   await f.advance()
   expect(f.tracker.progress()).toBeUndefined()
   await f.advance(1000)
-  expect(f.tracker.progress()).toEqual({ stage: "loading", done: 0, total: 1 })
+  expect(f.tracker.progress()).toEqual({ stage: "indexing", done: 0, total: 0 })
   f.state.trees = []
   f.tracker.setMode("branch")
   await f.advance()

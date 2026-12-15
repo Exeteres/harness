@@ -40,8 +40,19 @@ const contextLimit = 10000
 const immediate = { enter: "none", exit: "none", layout: false } as const
 
 function progressText({ stage, done, total }: ReviewProgress) {
+  if (stage === "discovering") return "Discovering worktrees"
   if (!(done >= 0 && done < total)) return ""
   return `${stage === "indexing" ? "Indexing worktrees" : "Loading changes"} · ${Math.floor(100 * done / total)}%`
+}
+
+function diffProgress(progress: ReviewProgress) {
+  if (progress.stage === "finalizing") return "Finalizing diffs"
+  if (progress.stage !== "indexing") return progressText(progress)
+  const { done, total } = progress
+  if (!total) return "Counting diffs"
+  if (done >= total) return "Finalizing diffs"
+  const number = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+  return `Indexing diffs · ${number(done)}/${number(total)} ${total === 1 ? "file" : "files"} · ${Math.floor(100 * done / total)}%`
 }
 
 function originalText(anchor: Anchor) {
@@ -63,7 +74,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   // The first render precedes feed readiness and the deferred providers call.
   let enumerating = true
   const discovering = new Set<string>()
-  let discoveryTotal = 0, received = 0, activity = ""
+  let discoveryTotal = 0, activity = ""
   let inspection = -1, completedReads = 0
   const retries = new Map<string, () => void>()
   let files: ChangedFile[] = [], file: ChangedFile | undefined, comparison: Comparison | undefined
@@ -389,11 +400,8 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       changed = true
     }
     const pending = !page.complete || page.more
-    received = (page.reset ? 0 : received) + page.rows.length
     const before = activity
-    activity = page.progress ? progressText(page.progress) : pending ? progressText({ stage: "indexing",
-      done: page.remaining ? received : 0, total: page.remaining ? received + page.remaining : 1 }) : ""
-    if (!page.more) received = 0
+    activity = page.progress ? diffProgress(page.progress) : ""
     if (resetSeen && !pending) {
       for (const id of tracked.keys()) if (!resetSeen.has(id)) { tracked.delete(id); changed = true }
       resetSeen = undefined
@@ -416,8 +424,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
   client.reviewChanged?.Connect(receive)
   client.reviewSync?.Connect((next, active) => {
     if (mode !== next) return
-    received = 0
-    activity = active ? progressText({ stage: "indexing", done: 0, total: 1 }) : ""
+    activity = active ? "Discovering worktrees" : ""
     redraw()
   })
 
@@ -427,7 +434,6 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
       for (const [id, row] of tracked) tracked.set(id, { tree: row.tree })
       resetSeen = undefined
       activity = ""
-      received = 0
       enumerating = true
       mode = next
     }
@@ -879,7 +885,7 @@ export function reviewPanel(ctx: WindowContext, client: ReturnType<typeof connec
     const panes = [sidebar, ui.divider({ vertical: !narrow }), inspector]
     function footerProgress() {
       if (!started || !client.feed.ready) return ""
-      if (client.feed.tracking && activity) return activity
+      if (client.feed.tracking) return activity
       if (!client.feed.tracking && pending) return progressText({ stage: "indexing",
         done: discoveryTotal - discovering.size, total: discoveryTotal || 1 })
       if (inspection === generation) return progressText({ stage: "loading", done: completedReads, total: completedReads + 1 })

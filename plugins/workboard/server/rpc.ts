@@ -98,7 +98,7 @@ const outputs = {
   providers: object({ providerIds: array(id) }), describe: descriptor,
   track: object({ rows: array(object({ tree, comparison: resolved, files, error: text, removed: flag }, ["tree"])),
     next: id, more: flag, reset: flag, complete: flag, errors: failures, remaining: offset,
-    progress: object({ stage: { enum: ["indexing", "loading"] }, done: offset, total: positive }),
+    progress: object({ stage: { enum: ["discovering", "indexing", "loading", "finalizing"] }, done: offset, total: offset }),
   }, ["rows", "next", "more", "reset", "complete", "errors"]),
   worktrees: object({ worktrees: array(tree), errors: failures }, ["worktrees"]),
   resolve: resolved,

@@ -15,17 +15,32 @@ type View = {
 
 // Keep the last complete listing per checkout. A new server or a retired mode
 // changes the cursor namespace, so reconnects cannot skip the new inventory.
-export function reviewCache(provider: ReturnType<typeof createRegistry>, providerIds: string[]) {
+export function reviewCache(provider: ReturnType<typeof createRegistry>, providerIds: string[], dataDirectory?: string) {
+  const listeners = new Set<() => void>()
   const views = new Map<Mode, View>()
   const clients = new Map<string, { mode: Mode; expires: number }>()
   const retiring = new Set<Promise<void>>()
   let revision = 0, closed = false
+  let pending: ReturnType<typeof setTimeout> | undefined
+  function notifyProgress(listed: boolean) {
+    if (listed && !closed) queueMicrotask(() => {
+      if ([...views.values()].some(view => view.engine.progress()?.total)) {
+        for (const notify of listeners) notify()
+      }
+    })
+    if (closed || pending) return
+    pending = setTimeout(() => {
+      pending = undefined
+      for (const notify of listeners) notify()
+    }, 100)
+    pending.unref()
+  }
 
   // Sample on reads and the existing notification tick, never per file. A
   // client that observed a busy page must also be woken when it becomes idle.
   function sample(view: View) {
     const progress = view.engine.progress()
-    const activity = progress && `${progress.stage}:${Math.floor(100 * progress.done / progress.total)}`
+    const activity = progress && `${progress.stage}:${progress.done}:${progress.total}`
     if (activity !== view.activity) { view.activity = activity; revision++ }
     return progress
   }
@@ -106,7 +121,8 @@ export function reviewCache(provider: ReturnType<typeof createRegistry>, provide
         put(view, { tree: old.tree, comparison: item.comparison, files: item.files })
       }
     }
-    const engine = createTracking({ providerIds, onEvent, warm: provider.warm, release: provider.release,
+    const engine = createTracking({ providerIds, dataDirectory, onEvent, warm: provider.warm, release: provider.release,
+      onProgress: notifyProgress,
       inventory: (providerId, signal) => provider("worktree.list", { providerId }, signal) })
     const view: View = { prefix: randomUUID() + ":", entries: new Map(), errors: new Map(), engine: { ...engine, async stop() {
       await engine.stop()
@@ -164,16 +180,22 @@ export function reviewCache(provider: ReturnType<typeof createRegistry>, provide
     }
     // RPC validates the object before JSON encoding. Optional fields must be absent when idle.
     return { rows, next: view.prefix + (remaining ? next : revision), reset, more: remaining > 0, remaining, ...(progress && { progress }),
-      complete: providerIds.every(id => view.errors.has(id)), errors: [...view.errors.values()].flat() }
+      complete: !progress && providerIds.every(id => view.errors.has(id)), errors: [...view.errors.values()].flat() }
   }
 
-  return { track, reconcile, revision() {
+  return { track, reconcile, listeners, revision() {
       for (const view of views.values()) sample(view)
       return String(revision)
     },
-    refresh(id: string) { for (const view of views.values()) view.engine.refresh(id) },
+    refresh(id: string, path?: string) { for (const view of views.values()) view.engine.refresh(id, path) },
+    disconnect(prefix: string) {
+      for (const id of clients.keys()) if (id.startsWith(prefix)) clients.delete(id)
+      reconcile()
+    },
+    rescan() { for (const view of views.values()) view.engine.rescan() },
     async close() {
       closed = true
+      clearTimeout(pending)
       provider.retired.delete(retire)
       await Promise.all([...retiring, ...[...views.values()].map(view => view.engine.stop())])
       views.clear()

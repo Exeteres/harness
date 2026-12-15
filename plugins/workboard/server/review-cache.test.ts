@@ -2,6 +2,10 @@ import { expect, test } from "bun:test"
 import { reviewCache } from "./review-cache.ts"
 import { createRegistry, ProviderError } from "./vcs/index.ts"
 import { contextView } from "../review/context.ts"
+import { attachReview } from "./review-service.ts"
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 const script = `
 const {version,id,method,params} = await Bun.stdin.json()
@@ -28,6 +32,120 @@ function fixture(source = script) {
   return { calls, registry }
 }
 
+test("compatible locations share a live scheduler until last detach, with isolated config and foreground handles", async () => {
+  const root = mkdtempSync(join(tmpdir(), "review-locations-"))
+  const alias = join(root, "alias")
+  const options = { git: false as const, providers: { sample: { command: [process.execPath, "-e", script.replace("length:1095", "length:1")] } } }
+  const ready = Promise.withResolvers<void>()
+  const first = attachReview(root, options, async () => [])
+  symlinkSync(root, alias)
+  const second = attachReview(alias, options, async () => [])
+  const other = attachReview(root, { git: false }, async () => [])
+  try {
+    expect(first.cache).toBe(second.cache)
+    expect(first.cache).not.toBe(other.cache)
+    expect(first.prefix).not.toBe(second.prefix)
+    const input = { clientId: second.prefix + "test", mode: "all" as const }
+    first.cache.listeners.add(() => ready.resolve())
+    await ready.promise
+    await first.detach()
+    const tree = second.cache.track(input).rows[0].tree
+    const foreground = await second.provider("comparison.resolve", { ...tree, mode: "all" })
+    await expect(first.provider("comparison.files", foreground)).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+    await second.detach()
+    expect(() => second.cache.track(input)).toThrow("stopped")
+  } finally {
+    await Promise.all([first.detach(), second.detach(), other.detach()])
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+const incremental = script.replace("comparisonLoad:true", "comparisonLoad:true,comparisonUpdate:true")
+  .replace("nextCursor:", "totalFiles:2,nextCursor:")
+
+function delta(change: string) {
+  return incremental.replace("else process.exit(2)", `else if (method === 'comparison.update') {
+    if(params.comparisonId!=='token'||params.snapshotId!=='s'||params.repositoryId!=='r'||params.worktreeId!=='0'||
+      params.context!==4||params.paths.join(',')!=='first') process.exit(3)
+    const file = {path:'renamed',oldPath:'first',status:'renamed',binary:false}
+    const result = {previousSnapshotId:'s',comparison:{...comparison,snapshotId:'s2',comparisonId:'token2'},
+      files:[file],diffs:[{path:'renamed',format:'unified',patch:'+new',binary:false,truncated:false}],removedPaths:['first']}
+    ${change}
+  } else process.exit(2)`)
+}
+
+test("external restart resolves a fresh bound handle and reuses only an exact checkpoint", async () => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), "review-provider-"))
+  const calls: string[] = []
+  const source = incremental.replace("length:1095", "length:1")
+    .replace("snapshotId:'s'", "snapshotId:await Bun.file(process.argv.at(-1)).text()")
+  const marker = join(dataDirectory, "fixture")
+  async function restart(snapshot: string, id = "sample") {
+    await Bun.write(marker, snapshot)
+    const registry = createRegistry({ git: false, dataDirectory, diagnostics: message => calls.push(message.trim()),
+      providers: { [id]: { command: [process.execPath, "-e", source, marker] } } })
+    const { worktrees: [tree] } = await registry("worktree.list", {})
+    const { comparison } = (await registry.warm(tree, "all", undefined, new AbortController().signal))!
+    const { comparisonId } = comparison
+    expect(comparison.snapshotId).toBe(snapshot)
+    for (const context of [3, 4]) expect((await registry("comparison.diff", { comparisonId, path: "last", context })).patch).toContain("+after")
+    registry.release(comparisonId)
+    return comparisonId
+  }
+  try {
+    const first = await restart("s")
+    calls.length = 0
+    expect(await restart("s")).not.toBe(first)
+    expect(calls).toEqual(["provider.describe", "worktree.list", "comparison.resolve"])
+    await restart("s2")
+    await restart("s2", "another")
+    expect(calls.filter(method => method === "comparison.load")).toHaveLength(4)
+  } finally { rmSync(dataDirectory, { recursive: true, force: true }) }
+})
+
+test("a native delta retains unaffected indexed bodies, scopes handles and atomically replaces renamed paths", async () => {
+  const { registry, calls } = fixture(delta("reply(result)"))
+  const { worktrees: [tree] } = await registry("worktree.list", {})
+  const signal = new AbortController().signal
+  const progress: unknown[] = []
+  const first = (await registry.warm(tree, "all", undefined, signal, (...args) => progress.push(args)))!
+  expect(progress).toEqual([[1, 2], [2, 2]])
+  const next = (await registry.warm(tree, "all", "s", signal, undefined, new Set(["first"])))!
+  const read = (comparisonId: string, path: string, context = 3) => registry("comparison.diff", { comparisonId, path, context })
+  const before = first.comparison.comparisonId, after = next.comparison.comparisonId
+  expect(before).not.toBe(after)
+  expect((await read(before, "first")).patch).toContain("+after")
+  await expect(read(after, "first")).rejects.toMatchObject({ code: "ACCESS_DENIED" })
+  registry.release(before)
+  for (const context of [3, 4]) {
+    expect((await read(after, "last", context)).patch).toContain("+after")
+    expect((await read(after, "renamed", context)).patch).toBe("+new")
+  }
+  expect(calls.slice(2)).toEqual(["comparison.load", "comparison.load", "comparison.update"])
+  registry.release(after)
+  await expect(read(after, "last")).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+})
+
+test("reject partial or ambiguous deltas and restart a stale update from the first bulk page", async () => {
+  for (const change of ["result.removedPaths=['../bad'];reply(result)", "result.diffs=[];reply(result)",
+    "result.previousSnapshotId='other';reply(result)", "console.log(JSON.stringify({version,id,error:{code:'COMPARISON_STALE',message:'expired',retryable:true}}))"]) {
+    const { registry, calls } = fixture(delta(change))
+    const { worktrees: [tree] } = await registry("worktree.list", {})
+    const signal = new AbortController().signal
+    const first = (await registry.warm(tree, "all", undefined, signal))!
+    const next = registry.warm(tree, "all", "s", signal, undefined, new Set(["first"]))
+    if (change.startsWith("result.removed") || change.startsWith("result.diffs")) {
+      await expect(next).rejects.toMatchObject({ code: "INVALID_RESPONSE" })
+    } else {
+      const restored = (await next)!
+      expect(restored.files).toEqual(first.files)
+      expect(calls.slice(-3)).toEqual(["comparison.update", "comparison.load", "comparison.load"])
+      registry.release(restored.comparison.comparisonId)
+    }
+    registry.release(first.comparison.comparisonId)
+  }
+})
+
 test("startup warms only mounted roots, pages the inventory, and serves both contexts from the completed batch", async () => {
   const { calls, registry } = fixture()
   const ready = Promise.withResolvers<void>()
@@ -40,7 +158,7 @@ test("startup warms only mounted roots, pages the inventory, and serves both con
   const cache = reviewCache(registry, registry.providerIds)
   const input = { clientId: "window", mode: "all" as const }
   try {
-    expect(cache.track(input).progress).toEqual({ stage: "indexing", done: 0, total: 1 })
+    expect(cache.track(input).progress).toEqual({ stage: "discovering", done: 0, total: 0 })
     await ready.promise
     let page = cache.track(input)
     expect(page.reset).toBe(true)
@@ -87,7 +205,7 @@ test("an unchanged refresh wakes a reader when the scan settles without any new 
     expect(cache.track(input)).not.toHaveProperty("progress")
     done = Promise.withResolvers<void>()
     const page = cache.track({ ...input, refresh: true })
-    expect(page.progress?.stage).toBe("indexing")
+    expect(page.progress?.stage).toBe("discovering")
     const before = cache.revision()
     await done.promise
     expect(cache.revision()).not.toBe(before)
@@ -133,6 +251,7 @@ test("terminal errors retire published reads immediately while temporary failure
 
 test("reject unordered pages, cursor loops and mixed snapshots before publishing a handle", async () => {
   for (const [source, code] of [
+    [incremental.replace("totalFiles:2", "totalFiles:3"), "INVALID_RESPONSE"],
     [script.replace("diffs:[{path,", "diffs:[{path:'wrong',"), "INVALID_RESPONSE"],
     [script.replace("params.cursor?null:'second'", "'second'"), "INVALID_RESPONSE"],
     [script.replace("reply({comparison,files", "reply({comparison:{...comparison,snapshotId:path},files"), "COMPARISON_STALE"],

@@ -53,6 +53,7 @@ function parse(diff: string) {
 
 interface Window {
   chunk: Chunk
+  label?: string
   start: number
   end: number
   first: number
@@ -89,11 +90,15 @@ export function contextView(base: string, expanded: string, settings: Expansions
     const start = Math.max(0, first.i - count(setting?.above))
     const end = Math.min(first.chunk.rows.length - 1, last.i + count(setting?.below))
     // a later expansion can reach back across several previously separate groups
-    const group = { chunk: first.chunk, start, end, first: first.i, last: last.i, belowKey }
+    const group: Window = { chunk: first.chunk, start, end, first: first.i, last: last.i, belowKey,
+      label: start === offset ? chunk.label : undefined }
     while (groups.length) {
       const previous = groups.at(-1)!
       if (previous.chunk !== group.chunk || previous.end + 1 < group.start) break
-      group.start = Math.min(previous.start, group.start)
+      if (previous.start <= group.start) {
+        group.start = previous.start
+        group.label = previous.label
+      }
       group.end = Math.max(previous.end, group.end)
       group.first = previous.first
       groups.pop()
@@ -106,7 +111,7 @@ export function contextView(base: string, expanded: string, settings: Expansions
 }
 
 // A four-line probe can join changes that have separate three-line hunks.
-export function initialPatch(probe: string) {
+export function initialPatch(probe: string, defaultGitLabels = true) {
   const { chunks, preamble, valid } = parse(probe)
   if (!valid || !chunks.length) return probe
   const groups: Window[] = []
@@ -121,19 +126,40 @@ export function initialPatch(probe: string) {
       } else groups.push({ chunk, start, end, first: i, last: i, belowKey: sourceKey(row) })
     }
   }
+  if (defaultGitLabels) {
+    // Git's default function finder searches old-side lines before the hunk.
+    // Scan each source chunk once, including deletions but never additions.
+    let source: Chunk | undefined, cursor = 0, label = ""
+    for (const group of groups) {
+      if (source !== group.chunk) {
+        source = group.chunk
+        cursor = 0
+        label = source.label
+      }
+      while (cursor < group.start) {
+        const row = source.rows[cursor++]
+        if (row.kind === "add" || !/^[ -][a-zA-Z_$]/.test(row.text)) continue
+        label = " " + row.text.slice(1).trimEnd()
+      }
+      // Git caps the function text at 80 bytes, not 80 UTF-16 code units.
+      group.label = label && " " + new TextDecoder().decode(new TextEncoder().encode(label.slice(1, 81)).subarray(0, 80))
+    }
+  }
   return render(preamble, groups).diff + (probe.endsWith("\n") ? "\n" : "")
 }
 
 function render(output: string[], groups: Window[]) {
   const hunks: ContextHunk[] = []
-  for (const { chunk, start, end, first, last, belowKey } of groups) {
+  for (const { chunk, start, end, first, last, belowKey, label } of groups) {
     const body = chunk.rows.slice(start, end + 1)
     const oldCount = body.filter(row => row.kind !== "add").length
     const newCount = body.filter(row => row.kind !== "delete").length
     const oldStart = body[0].oldBefore - Number(!oldCount)
     const newStart = body[0].newBefore - Number(!newCount)
     const header = output.length
-    output.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${chunk.label}`)
+    // A provider or custom diff driver may use its own section grammar. Its
+    // original label is authoritative only at the original hunk boundary.
+    output.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${label ?? (start === 0 ? chunk.label : "")}`)
     for (const row of body) {
       output.push(row.text)
       if (row.marker) output.push(row.marker)

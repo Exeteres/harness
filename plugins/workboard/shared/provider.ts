@@ -16,6 +16,7 @@ export type ProviderInfo = {
     immutableSnapshots?: boolean
     fileActions?: boolean
     comparisonLoad?: boolean
+    comparisonUpdate?: boolean
   }
 }
 export type ProviderFailure = { providerId: string; code: string; message: string; retryable: boolean }
@@ -42,6 +43,7 @@ export type Comparison = {
   snapshotId: string
 }
 export type ChangedFile = {
+  fingerprint?: string
   path: string
   oldPath?: string
   status: "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked" | "conflicted"
@@ -67,13 +69,17 @@ export type BatchMethods = {
   "comparison.load": [ComparisonInput & { context: 4; cursor?: string }, {
     comparison: Comparison; files: (ChangedFile & { binary: boolean })[]
     diffs: ({ path: string } & Required<ProviderMethods["comparison.diff"][1]>)[]
-    nextCursor: string | null
+    nextCursor: string | null; totalFiles?: number
+  }]
+  "comparison.update": [ComparisonInput & { comparisonId: string; snapshotId: string; paths: string[]; context: 4 }, {
+    previousSnapshotId: string; comparison: Comparison; files: (ChangedFile & { binary: boolean })[]
+    diffs: ({ path: string } & Required<ProviderMethods["comparison.diff"][1]>)[]; removedPaths: string[]
   }]
 }
 type WireMethods = BatchMethods & Omit<ProviderMethods, "provider.describe" | "worktree.list" | "comparison.files" | "comparison.diff"> & {
   "provider.describe": [Record<string, never>, { name: string; versions: number[];
-    capabilities: Required<Omit<NonNullable<ProviderInfo["capabilities"]>, "fileActions" | "comparisonLoad">> &
-      { fileActions?: boolean; comparisonLoad?: boolean } }]
+    capabilities: Required<Omit<NonNullable<ProviderInfo["capabilities"]>, "fileActions" | "comparisonLoad" | "comparisonUpdate">> &
+      { fileActions?: boolean; comparisonLoad?: boolean; comparisonUpdate?: boolean } }]
   "worktree.list": [Record<string, never>, { worktrees: { id: string; repositoryId: string; name: string; root: string;
     branch: string | null; availability: NonNullable<Worktree["availability"]> }[] }]
   "comparison.files": [{ comparisonId: string }, { files: (ChangedFile & { binary: boolean })[] }]

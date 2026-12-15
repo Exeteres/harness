@@ -69,7 +69,7 @@ test("the selection dock stays below the diff and above progress across wide and
     expect(view.diff.revealRow).toBeUndefined()
     expect(view.diff.keepVisibleRange).toEqual({ key: composer.key, startRow: 2, endRow: 2, activeRow: 2 })
     expect(view.find("review-tree")).toBeDefined()
-    expect(view.find("review-footer").children.at(-1)?.props).toBe("Indexing worktrees · 50%")
+    expect(view.find("review-footer").children.at(-1)?.props).toBe("Indexing diffs · 1/2 files · 50%")
   }
 })
 

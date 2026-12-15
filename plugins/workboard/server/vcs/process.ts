@@ -1,4 +1,12 @@
+const providerError = Symbol.for("workboard.provider.error")
+
 export class ProviderError extends Error {
+  // A location can receive an error created by the shared review service's
+  // module graph rather than its own copy of this constructor.
+  readonly [providerError] = true
+  static [Symbol.hasInstance](value: unknown): value is ProviderError {
+    return value instanceof Error && providerError in value
+  }
   constructor(
     readonly code: string,
     message: string,
@@ -19,7 +27,9 @@ type Options = Limits & {
   signal?: AbortSignal
   stdin?: string
   env?: Record<string, string>
+  inheritEnv?: boolean
   accept?: number[]
+  consume?: (chunk: Uint8Array) => void
 }
 
 export async function run(argv: string[], options: Options = {}) {
@@ -29,12 +39,13 @@ export async function run(argv: string[], options: Options = {}) {
     stdin: options.stdin === undefined ? "ignore" : Buffer.from(options.stdin),
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, ...options.env },
+    env: options.inheritEnv === false ? options.env : { ...process.env, ...options.env },
   })
   let bytes = 0
   async function read(stream: ReadableStream<Uint8Array>) {
     const chunks: Uint8Array[] = []
     for await (const chunk of stream) {
+      if (stream === child.stdout && options.consume) { options.consume(chunk); continue }
       bytes += chunk.length
       if (bytes > maxBytes) throw new ProviderError("OUTPUT_LIMIT", "Provider output limit exceeded")
       chunks.push(chunk)

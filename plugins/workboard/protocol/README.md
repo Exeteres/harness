@@ -35,7 +35,9 @@ the package. The host starts a fresh process for each call and passes
 arguments literally, without a shell. Read exactly one UTF-8 JSON object from
 stdin through EOF and write exactly one UTF-8 JSON object to stdout. Use stderr
 for diagnostics. Exit zero for results and application errors. A nonzero exit
-is a transport failure regardless of stdout.
+is a transport failure regardless of stdout. Providers inherit user, path,
+locale, temporary and XDG directories (including `XDG_RUNTIME_DIR`), CA paths
+and the SSH agent socket. Use user-local configuration for provider settings.
 
 ```json
 {"version":1,"id":"a1","method":"comparison.files","params":{"comparisonId":"c1"}}
@@ -102,7 +104,9 @@ in one paginated operation. Otherwise the host uses `comparison.files` and
 `comparison.diff` with bounded concurrency.
 
 - `comparison.load` takes `{repositoryId,worktreeId,mode,context:4,cursor?}`.
-  The first request omits `cursor`. Return `{comparison,files,diffs,nextCursor}`.
+  The first request omits `cursor`. Return `{comparison,files,diffs,nextCursor,totalFiles?}`.
+  When supplied, `totalFiles` is the same full manifest size on every page,
+  including the last. Reuse a frozen manifest across pages.
 - `comparison` is the complete `comparison.resolve` result, identical on every
   page. `files` contains up to 64 entries in the `comparison.files` format.
   Each entry has one corresponding `{path,format:"unified",patch,binary,truncated}`
@@ -114,6 +118,34 @@ in one paginated operation. Otherwise the host uses `comparison.files` and
   request with the cursor and identical target fields. If the snapshot expires,
   return retryable `COMPARISON_STALE`; the host discards partial results and
   restarts from the first page.
+
+With `comparisonLoad`, optionally advertise `capabilities.comparisonUpdate: true`.
+For a known edit the host calls `comparison.update` with
+`{repositoryId,worktreeId,mode,comparisonId,snapshotId,paths,context:4}`.
+The IDs refer to the last complete native snapshot. `paths` contains 1–64
+distinct relative hints. Verify the checkout, prior snapshot and paths. Return
+`{previousSnapshotId,comparison,files,diffs,removedPaths}`. The previous ID
+must match the request. Use the same aligned file and patch format as one
+load page. Include all changes, including concurrent edits and rename
+destinations. List disappeared keys, including rename sources, exactly once
+in `removedPaths`. Unmentioned entries must remain byte-identical. An
+unchanged snapshot has empty arrays. If continuity cannot be proven, return
+retryable `COMPARISON_STALE`; for an ambiguous or oversized update return
+`FULL_LOAD_REQUIRED`. The host falls back to a complete paged load.
+
+Discovery and file counting are indeterminate until every eligible mounted
+checkout in the cycle has a manifest count. The footer then shows indexed
+files divided by the sum of those counts, including collapsed checkouts and
+completed jobs. Each accepted patch contributes one file. Incremental updates
+count only affected files. Failed jobs report errors separately. Idle status
+is blank.
+
+The server checkpoints complete snapshots in `review-patches-v1.sqlite` in
+the plugin data directory. On restart a fresh inventory and comparison are
+required. External providers must change `snapshotId` whenever patch contents
+or endpoints change. Reuse requires the same provider configuration, checkout,
+mode, format, snapshot and revisions, plus verified manifest and patch hashes.
+The host always issues new comparison handles.
 
 ## Optional file actions
 
@@ -139,9 +171,13 @@ directories. Set `review.git.enable = false` for an external-only configuration.
 Keep one registry instance for discovery and comparisons. Git uses the native
 worktree administrative directory identity. The latest 512 foreground Git
 comparisons are independent of active tracked handles. Tracking freezes a pair
-of trees once per scan, batches patches and shares a 64 MiB patch cache across
-providers. An evicted patch is read from the same comparison or returns
-`COMPARISON_STALE`. Temporary indexes and object stores isolate working tree
+of trees once per scan and streams one four-line diff across the comparison.
+Full object IDs, modes and rename pairs identify changed paths on later scans.
+Git checks each checkpoint entry against the freshly frozen trees, path,
+rename source, full object IDs, modes, diff driver and rendering configuration.
+Only missing or changed entries require patch generation. The live SQLite
+index uses private temporary rows with a 16 MiB page cache shared across
+providers and compatible locations. Temporary indexes and object stores isolate working tree
 snapshots; the private index retains a conservative timestamp for same-size edits.
 
 | Mode | From | To |

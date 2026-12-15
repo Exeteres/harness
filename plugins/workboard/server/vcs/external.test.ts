@@ -23,6 +23,22 @@ const script = `
   }
 `
 
+test("the provider inherits the user runtime directory without unrelated server variables", async () => {
+  const previous = process.env.XDG_RUNTIME_DIR
+  const runtime = mkdtempSync(join(tmpdir(), "provider-runtime-"))
+  process.env.XDG_RUNTIME_DIR = runtime
+  process.env.WORKBOARD_TEST_PARENT = "server-only"
+  try {
+    const source = `if (process.env.XDG_RUNTIME_DIR !== ${JSON.stringify(runtime)} || process.env.WORKBOARD_TEST_PARENT) process.exit(2);` + script
+    const registry = createRegistry({ git: false, providers: { sample: { command: [process.execPath, "-e", source, "literal $HOME ; *"] } } })
+    expect((await registry("provider.describe", {})).modes).toEqual(["all"])
+  } finally {
+    delete process.env.WORKBOARD_TEST_PARENT
+    if (previous === undefined) delete process.env.XDG_RUNTIME_DIR
+    else process.env.XDG_RUNTIME_DIR = previous
+  }
+})
+
 test("one process per request, literal argv, correlated replies and portable comparison tokens", async () => {
   const messages: string[] = []
   const provider = createRegistry({

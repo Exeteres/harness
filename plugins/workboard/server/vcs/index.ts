@@ -3,7 +3,8 @@ import type { Comparison, ComparisonInput, Mode, ProviderFailure, ProviderInfo, 
 import { gitProvider, liveRegistration } from "./git.ts"
 import { createFileActions } from "./actions.ts"
 import { externalProvider, type BatchProvider } from "./external.ts"
-import { loadBatch, loadLegacy, type Listing } from "./batch.ts"
+import { loadBatch, loadFiles, updateBatch, type Listing, type Progress } from "./batch.ts"
+import { patchIndex } from "./patch-index.ts"
 import { ProviderError, type Limits } from "./process.ts"
 import { reviewPath } from "./paths.ts"
 export { ProviderError }
@@ -12,8 +13,9 @@ export function terminalComparison(error: unknown) {
   return error instanceof ProviderError && ["COMPARISON_STALE", "WORKTREE_UNAVAILABLE", "WORKTREE_MISSING", "IDENTITY_MISMATCH"].includes(error.code)
 }
 
-export type GitOptions = Limits & { git?: string[]; base?: string }
+export type GitOptions = Limits & { git?: string[]; base?: string; dataDirectory?: string }
 export type RegistryOptions = Limits & {
+  dataDirectory?: string
   roots?: () => Promise<string[]>
   gitRoots?: () => string[]
   comparisonOwners?: { bind(token: string, binding: string): void; matches(token: string, binding: string): boolean }
@@ -52,31 +54,30 @@ export function createRegistry(options: RegistryOptions = {}) {
     providers.set(id, adapter)
     adapters.set(id, adapter)
   }
-  const actions = createFileActions(gitOptions, providers)
   const owners = new Map<string, Worktree>()
   const published = new Map<string, number>()
   let discovery = 0
   const metadata = new Map<string, ProviderInfo>()
   type Handle = { providerId: string; repositoryId: string; worktreeId: string; nativeWorktreeId: string;
     nativeId: string; token: string; binding: string; paths?: Set<string> }
-  const comparisons = new Map<string, Handle>()
-  const tracked = new Map<string, Handle & { input: ComparisonInput; listing: Listing; root: string }>()
+  const tracked = new Map<string, Handle & { key: string; input: ComparisonInput; listing: Listing; root: string }>()
+  const snapshots = new Map<string, string>()
+  function snapshotKey(tree: Worktree, mode: Mode, snapshotId: string) {
+    return JSON.stringify([tree.provider!.id, tree.repositoryId, tree.worktreeId, tree.nativeWorktreeId, tree.root, mode, snapshotId])
+  }
   const retired = new Set<(worktreeId: string, mode: Mode, comparisonId: string, error: ProviderError) => void>()
-  type Diff = ProviderMethods["comparison.diff"][1]
-  const patches = new Map<string, { diff: Diff; bytes: number; keys: Set<string> }>()
-  const cacheKeys = new Map<string, Set<string>>()
-  let bytes = 0
-  function evict(key: string) {
-    const item = patches.get(key)
-    if (!item) return
-    bytes -= item.bytes
-    item.keys.delete(key)
-    patches.delete(key)
+  const patches = patchIndex(options.dataDirectory)
+  function checkpointScope(tree: Worktree, mode: Mode) {
+    const id = tree.provider!.id
+    const config = id === "git" ? [options.git, options.base, options.maxBytes] : options.providers?.[id]
+    return createHash("sha256").update(JSON.stringify(["unified:4+3:v1", config, tree.provider,
+      tree.repositoryId, tree.nativeWorktreeId, tree.worktreeId, tree.root, mode])).digest("hex")
   }
   function release(comparisonId: string) {
+    const handle = tracked.get(comparisonId)
+    if (handle && snapshots.get(handle.key) === comparisonId) snapshots.delete(handle.key)
     tracked.delete(comparisonId)
-    for (const key of cacheKeys.get(comparisonId) ?? []) evict(key)
-    cacheKeys.delete(comparisonId)
+    patches.release(comparisonId)
   }
   function rejectCached(comparisonId: string, error: ProviderError) {
     const handle = tracked.get(comparisonId)
@@ -106,22 +107,32 @@ export function createRegistry(options: RegistryOptions = {}) {
       nativeWorktreeId: tree.nativeWorktreeId!, nativeId: result.comparisonId, token, binding }
   }
 
-  async function warm(tree: Worktree, mode: Mode, previous: string | undefined, signal: AbortSignal, changed?: () => void): Promise<Listing | undefined> {
+  async function warm(tree: Worktree, mode: Mode, previous: string | undefined, signal: AbortSignal, changed?: Progress,
+    hints?: ReadonlySet<string>): Promise<Listing | undefined> {
     for (let attempt = 0; ; attempt++) {
       const comparisonId = `wb1:${randomUUID()}`
       try {
-        return await readSnapshot(tree, mode, previous, signal, comparisonId, changed)
+        const listing = await readSnapshot(tree, mode, previous, signal, comparisonId, changed, hints)
+        if (!listing) release(comparisonId)
+        return listing
       } catch (reason) {
         release(comparisonId)
         signal.throwIfAborted()
-        if (attempt || !(reason instanceof ProviderError) || reason.code !== "COMPARISON_STALE" || !reason.retryable) throw reason
+        if (attempt || !(reason instanceof ProviderError)) throw reason
+        if (hints?.size && ["COMPARISON_STALE", "FULL_LOAD_REQUIRED", "OUTPUT_LIMIT"].includes(reason.code)) {
+          previous = undefined
+          hints = undefined
+        } else if (reason.code !== "COMPARISON_STALE" || !reason.retryable) throw reason
       }
     }
   }
-  async function readSnapshot(tree: Worktree, mode: Mode, previous: string | undefined, signal: AbortSignal, comparisonId: string, changed?: () => void) {
+  async function readSnapshot(tree: Worktree, mode: Mode, previous: string | undefined, signal: AbortSignal, comparisonId: string,
+    changed?: Progress, hints?: ReadonlySet<string>) {
     const id = tree.provider!.id
     const input = { repositoryId: tree.repositoryId, worktreeId: tree.nativeWorktreeId!, mode }
-    const keys = new Set<string>()
+    const priorId = previous && snapshots.get(snapshotKey(tree, mode, previous))
+    const prior = priorId && tracked.get(priorId)
+    const index = patches.begin(comparisonId, checkpointScope(tree, mode), prior ? prior.listing.comparison.comparisonId : undefined)
     const current = () => {
       signal.throwIfAborted()
       const owner = owners.get(tree.worktreeId)
@@ -135,47 +146,42 @@ export function createRegistry(options: RegistryOptions = {}) {
       handle = bind(tree, comparison)
       if (id !== "git" && !ownership.matches(handle.token, handle.binding)) throw new ProviderError("COMPARISON_STALE", "Ambiguous comparison token")
     }
-    const save = (path: string, context: number, diff: Diff) => {
-      signal.throwIfAborted()
-      const key = JSON.stringify([comparisonId, path, context])
-      const size = 256 + 2 * (key.length + diff.patch.length)
-      evict(key)
-      keys.add(key)
-      cacheKeys.set(comparisonId, keys)
-      patches.set(key, { diff, bytes: size, keys })
-      bytes += size
-      while (bytes > 64 * 1024 * 1024) {
-        const first = patches.keys().next().value!
-        evict(first)
-      }
-    }
     current()
     if (id === "git") {
-      await git.snapshot(input, signal, undefined, undefined, { previous,
-        publish(comparison, files) { register(comparison); changed?.(); listing = { comparison, files } },
-        patch(path, context, patch, binary, truncated = false) { save(path, context, { format: "unified", patch, binary, truncated }) },
+      await git.snapshot(input, signal, undefined, undefined, { previous, hints, changed, reuse: index.reuse, save: index.save,
+        publish(comparison, files) { register(comparison); listing = { comparison, files } },
       })
     } else {
       const caps = tree.provider!.capabilities
       const adapter = lookup(id)
-      let resolved: Comparison | undefined
-      if (previous || !caps?.comparisonLoad) {
-        resolved = await adapter("comparison.resolve", input, signal)
-        if (resolved.snapshotId === previous) { register(resolved); return }
-        changed?.()
-      }
-      if (caps?.comparisonLoad) listing = await loadBatch(adapters.get(id)!, input, signal, register, save)
-      else {
-        resolved ??= await adapter("comparison.resolve", input, signal)
-        register(resolved)
-        listing = await loadLegacy(adapter, resolved, signal, !!caps?.contextExpansion, save)
+      if (prior && hints?.size && hints.size <= 64 && [...hints].every(reviewPath) && caps?.comparisonLoad && caps.comparisonUpdate &&
+          ownership.matches(prior.token, prior.binding)) {
+        listing = await updateBatch(adapters.get(id)!, input, signal, prior.listing, prior.nativeId, hints, register, index.save, index.reuse, changed)
+      } else {
+        let resolved: Comparison | undefined
+        if (previous || index.hasCheckpoint || !caps?.comparisonLoad) {
+          resolved = await adapter("comparison.resolve", input, signal)
+          register(resolved)
+          if (resolved.snapshotId === previous) return
+          changed?.()
+          const files = index.restoreProvider(resolved)
+          if (files) listing = { comparison: resolved, files }
+        }
+        if (!listing) listing = caps?.comparisonLoad
+          ? await loadBatch(adapters.get(id)!, input, signal, register, index.save, changed)
+          : await loadFiles(adapter, resolved!, signal, !!caps?.contextExpansion, index.save, changed)
       }
     }
     current()
     if (!listing || !handle) return
+    index.verify(listing.files)
     if (id !== "git" && !ownership.matches(handle.token, handle.binding)) throw new ProviderError("COMPARISON_STALE", "Comparison changed during tracking")
+    index.commit(listing.comparison, listing.files)
+    for (const file of listing.files) delete file.fingerprint
     listing.comparison = { ...listing.comparison, comparisonId }
-    tracked.set(comparisonId, { ...handle, input, listing, root: tree.root, paths: new Set(listing.files.map(file => file.path)) })
+    const key = snapshotKey(tree, mode, listing.comparison.snapshotId)
+    tracked.set(comparisonId, { ...handle, key, input, listing, root: tree.root, paths: new Set(listing.files.map(file => file.path)) })
+    snapshots.set(key, comparisonId)
     return listing
   }
   async function describe(id: string, signal?: AbortSignal) {
@@ -238,12 +244,19 @@ export function createRegistry(options: RegistryOptions = {}) {
       for (const id of ids) if (providers.has(id)) published.set(id, request)
       for (const [key, tree] of owners) if (ids.includes(tree.provider!.id)) owners.delete(key)
       for (const tree of worktrees) owners.set(tree.worktreeId, tree)
-      actions.register(worktrees)
     }
     return { worktrees, ...(errors.length ? { errors } : {}) }
   }
 
-  const call = (async (method: ProviderMethod, params: ProviderMethods[ProviderMethod][0], signal?: AbortSignal) => {
+  // Foreground handles and discard plans belong to one location, even when
+  // locations share the same background inventory and immutable patches.
+  function location() {
+    const comparisons = new Map<string, Handle>()
+    const actions = createFileActions(gitOptions, providers)
+    return ((method, params, signal) => call(method, params, signal, comparisons, actions)) as Registry
+  }
+  async function call(method: ProviderMethod, params: ProviderMethods[ProviderMethod][0], signal: AbortSignal | undefined,
+    comparisons: Map<string, Handle>, actions: ReturnType<typeof createFileActions>) {
     if (method === "worktree.list") {
       const { directory, providerId } = params as ProviderMethods[typeof method][0]
       return discover(directory ?? "", signal, false, providerId)
@@ -294,8 +307,7 @@ export function createRegistry(options: RegistryOptions = {}) {
         }
         const { path, context } = input as ProviderMethods[typeof method][0]
         if (!handle.paths.has(path)) throw new ProviderError("ACCESS_DENIED", "Path unavailable in this comparison")
-        const hit = cached && patches.get(JSON.stringify([input.comparisonId, path, context]))
-        if (hit) return hit.diff
+        if (cached && (context === 3 || context === 4)) return patches.read(input.comparisonId, path, context)
         const diff = cached && id === "git" ? await git.snapshot(cached.input, signal, comparisonId, { path, context })
           : await provider(method, { comparisonId, path, context }, signal)
         validate()
@@ -306,6 +318,7 @@ export function createRegistry(options: RegistryOptions = {}) {
       id = tree?.provider?.id
       if (!tree || !id || tree.repositoryId !== input.repositoryId || (tree.availability && tree.availability !== "available"))
         throw new ProviderError(method === "comparison.resolve" ? "COMPARISON_STALE" : "WORKTREE_UNAVAILABLE", "Rediscover this worktree")
+      if (method.startsWith("file.")) actions.register([tree])
       if (method === "file.inspect") return await actions.inspect(params as ProviderMethods[typeof method][0], signal)
       if (method === "file.prepareDiscard") return await actions.prepareDiscard(params as ProviderMethods[typeof method][0], signal)
       if (method === "file.discard") return await actions.discard(params as ProviderMethods[typeof method][0], signal)
@@ -323,7 +336,7 @@ export function createRegistry(options: RegistryOptions = {}) {
         rejectCached((params as { comparisonId: string }).comparisonId, error)
       throw id ? failure(id, error) : error
     }
-  }) as Registry
-  return Object.assign(call, { warm, release, retired,
+  }
+  return Object.assign(location(), { warm, release, retired, location,
     providerIds: [...providers.keys()], externalTrees: (signal: AbortSignal) => discover("", signal, true) })
 }

@@ -28,13 +28,20 @@ function result(method: ProviderMethod | keyof BatchMethods, value: unknown) {
       }
       const id = text(value.id) ? value.id : name
       check(capabilities.comparisonLoad === undefined || typeof capabilities.comparisonLoad === "boolean")
+      check(capabilities.comparisonUpdate === undefined || typeof capabilities.comparisonUpdate === "boolean")
       return { ...value, id, modes: supported }
     }
+    case "comparison.update":
     case "comparison.load":
       result("comparison.resolve", value.comparison)
       result("comparison.files", value)
       check(Array.isArray(value.files) && value.files.length <= 64 && Array.isArray(value.diffs) && value.files.length === value.diffs.length)
-      check(value.nextCursor === null || text(value.nextCursor))
+      if (method === "comparison.load") {
+        check(value.nextCursor === null || text(value.nextCursor))
+        check(value.totalFiles === undefined || (Number.isSafeInteger(value.totalFiles) && Number(value.totalFiles) >= 0))
+      } else {
+        check(text(value.previousSnapshotId) && Array.isArray(value.removedPaths) && value.removedPaths.every(text))
+      }
       for (const diff of value.diffs) {
         object(diff)
         check(text(diff.path) && (!diff.binary || diff.patch === ""))
@@ -85,10 +92,18 @@ function result(method: ProviderMethod | keyof BatchMethods, value: unknown) {
 export type BatchProvider = <K extends keyof BatchMethods>(method: K, input: BatchMethods[K][0], signal: AbortSignal) => Promise<BatchMethods[K][1]>
 
 export function externalProvider(command: string[], limits: Limits): Registry & BatchProvider {
+  // Keep the user's runtime and configuration directories without forwarding
+  // the server's credentials to child processes.
+  const env: Record<string, string> = {}
+  for (const name of ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "SSH_AUTH_SOCK"]) {
+    const value = process.env[name]
+    if (value !== undefined) env[name] = value
+  }
   return (async (method: ProviderMethod | keyof BatchMethods, params: unknown, signal?: AbortSignal) => {
     const request = { version: 1, id: crypto.randomUUID(), method,
       params: method === "worktree.list" || method === "provider.describe" ? {} : params } as ProviderRequest
-    const { stdout } = await run(command, { ...limits, signal, stdin: JSON.stringify(request) })
+    const { stdout } = await run(command, { ...limits, signal, env, inheritEnv: false, stdin: JSON.stringify(request) })
     let response: unknown
     try {
       response = JSON.parse(stdout)

@@ -6,7 +6,7 @@ import type {
 
 export const rpcId = "workboard"
 export type ReviewRow = { tree: Worktree; comparison?: Comparison; files?: ChangedFile[]; error?: string; removed?: boolean }
-export type ReviewProgress = { stage: "indexing" | "loading"; done: number; total: number }
+export type ReviewProgress = { stage: "discovering" | "indexing" | "loading" | "finalizing"; done: number; total: number }
 export type Events = {
   reviewChanged: { revision: string }
   changed: Change

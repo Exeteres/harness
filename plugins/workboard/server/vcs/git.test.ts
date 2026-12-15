@@ -271,12 +271,14 @@ test("cached Git reads reject replacement at the same path before inventory, for
     const { comparison } = (await registry.warm(tree, "working", undefined, new AbortController().signal))!
     const files = () => registry("comparison.files", comparison)
     const diff = () => registry("comparison.diff", { ...comparison, path: "original", context: 3 })
+    const wider = () => registry("comparison.diff", { ...comparison, path: "original", context: 12 })
+    expect((await wider()).patch).toContain("+first checkout")
     expect((await diff()).patch).toContain("+first checkout")
     expect((await files()).files).toHaveLength(1)
     git("worktree", "remove", "--force", root)
     git("worktree", "add", "--detach", root, "HEAD")
     write("sibling/original", "replacement\n")
-    for (const read of first === "files" ? [files, diff] : [diff, files])
+    for (const read of first === "files" ? [files, diff, wider] : [wider, diff, files])
       await expect(read()).rejects.toMatchObject({ code: "COMPARISON_STALE" })
     git("worktree", "remove", "--force", root)
   }

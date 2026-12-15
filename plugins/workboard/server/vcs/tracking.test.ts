@@ -409,3 +409,29 @@ test("obsolete inventory cannot revive a retired checkout or publish after shutd
   expect(f.events).toEqual([])
   expect(f.timers.size).toBe(0)
 })
+
+test("stale reads and watcher bursts converge per checkout with bounded backoff", async () => {
+  const a = tree("a"), b = tree("b")
+  let failures = 8
+  const f = fixture([a, b], {
+    async diff({ comparisonId }) {
+      if (comparisonId.startsWith("a:") && failures-- > 0) throw Object.assign(new Error("expired"), { code: "COMPARISON_STALE" })
+      return { patch: comparisonId }
+    }, reconcileMs: 120000,
+  })
+  await f.advance()
+  expect(f.complete().map(e => e.tree.worktreeId)).toEqual(["b"])
+  for (const ms of [200, 400, 800, 1600, 3200, 6400, 8000, 8000]) {
+    const count = f.calls.length
+    f.watches.get(a.root)!("src/a.ts")
+    f.tracker.recover("a")
+    await f.advance(ms - 1)
+    expect(f.calls).toHaveLength(count)
+    await f.advance(1)
+    expect(f.calls).toHaveLength(count + 1)
+  }
+  expect(f.events.filter(e => e.type === "error")).toEqual([])
+  expect(f.complete().map(e => e.tree.worktreeId)).toEqual(["b", "a"])
+  expect(f.tracker.progress()).toBeUndefined()
+  await f.tracker.stop()
+})

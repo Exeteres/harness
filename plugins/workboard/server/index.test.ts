@@ -54,7 +54,7 @@ test("Rune data path, user RPC, agent tools, remote invalidation and unload", as
   try {
     const cleanup = await plugin.setup(context as any)
     try {
-      expect(await handlers.storageInfo({}, { signal })).toEqual({ pluginDataDir: dir, tracking: true })
+      expect(await handlers.storageInfo({}, { signal })).toEqual({ pluginDataDir: dir, tracking: true, scopedRecovery: true })
       const page = await handlers.track({ clientId: "desktop", mode: "all" }, { signal })
       expect(page.reset).toBe(true)
       expect((await handlers.track({ clientId: "desktop", mode: "all", after: page.next }, { signal })).reset).toBe(false)

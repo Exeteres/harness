@@ -62,7 +62,7 @@ test("packaged server and Rune plugin agree on one board across locations and re
       })
       if (dispose) disposers.push(dispose)
       if (!client) throw new Error("Missing Workboard RPC registration")
-      expect(await client.storageInfo({})).toEqual({ pluginDataDir: expected, tracking: true })
+      expect(await client.storageInfo({})).toEqual({ pluginDataDir: expected, tracking: true, scopedRecovery: true })
       return client
     }
     const first = await start(root)

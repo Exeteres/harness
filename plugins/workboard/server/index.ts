@@ -1,3 +1,5 @@
+import { setTimeout as wait } from "node:timers/promises"
+import { comparisonStale } from "../shared/comparison.ts"
 import { Plugin } from "@opencode/plugin"
 import { readFile } from "node:fs/promises"
 import { rpcId, type Client, type Input, type Method, type Output } from "../shared/rpc.ts"
@@ -60,7 +62,7 @@ export default Plugin.define({
       let noticeSeq = store.latestNotice()
       function client(actor: Actor, signal: AbortSignal): Client {
         return {
-          storageInfo: async () => ({ ...store.storageInfo(), tracking: true, ...(autoOpen && { autoOpen }), ...(autoOpenDirectory && { autoOpenDirectory }) }),
+          storageInfo: async () => ({ ...store.storageInfo(), tracking: true, scopedRecovery: true, ...(autoOpen && { autoOpen }), ...(autoOpenDirectory && { autoOpenDirectory }) }),
           track: async input => cache.track({ ...input, clientId: prefix + input.clientId }),
           links: async input => store.links(input),
           observeHistory,
@@ -182,9 +184,18 @@ export default Plugin.define({
                 messageId: context.messageID, toolCallId: context.id,
               }
               if (name === "changes") {
-                const comparison = await invoke("resolve", input, actor, context.signal)
-                const { files } = await invoke("files", { comparisonId: comparison.comparisonId }, actor, context.signal)
-                return { content: JSON.stringify({ comparison, files }) }
+                // Only an unpublished pair can be retried. A caller's explicit
+                // diff handle must never be silently rebound to another snapshot.
+                for (let attempt = 0; ; attempt++) {
+                  try {
+                    const comparison = await invoke("resolve", input, actor, context.signal)
+                    const { files } = await invoke("files", { comparisonId: comparison.comparisonId }, actor, context.signal)
+                    return { content: JSON.stringify({ comparison, files }) }
+                  } catch (reason) {
+                    if (!comparisonStale(reason) || attempt >= 3) throw reason
+                    await wait(100 * 2 ** attempt, undefined, { signal: context.signal })
+                  }
+                }
               }
               if (name === "resolve" || name === "reopen") {
                 const status = name === "resolve" ? "resolved" : "open"

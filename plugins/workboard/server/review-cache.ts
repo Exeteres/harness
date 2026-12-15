@@ -3,6 +3,7 @@ import type { Mode, ProviderFailure } from "../shared/provider.ts"
 import type { Input, Output, ReviewRow } from "../shared/rpc.ts"
 import { terminalComparison, type createRegistry, type ProviderError } from "./vcs/index.ts"
 import { createTracking, type TrackingEvent } from "./vcs/tracking.ts"
+import { comparisonStale } from "../shared/comparison.ts"
 
 type Entry = { revision: number; row: ReviewRow }
 type View = {
@@ -93,8 +94,10 @@ export function reviewCache(provider: ReturnType<typeof createRegistry>, provide
       const old = view.entries.get(id)?.row
       if (event.type === "invalidate" || event.type === "remove") {
         discard(id)
-        if (event.type === "invalidate") generations.set(id, event.generation)
-        else {
+        if (event.type === "invalidate") {
+          generations.set(id, event.generation)
+          if (event.recovering && old && (old.comparison || old.error)) put(view, { tree: old.tree })
+        } else {
           generations.delete(id)
           if (old?.comparison) put(view, { tree: old.tree })
         }
@@ -108,6 +111,7 @@ export function reviewCache(provider: ReturnType<typeof createRegistry>, provide
       if (event.type === "files") staged.set(id, event)
       if (event.type === "error") {
         discard(id)
+        if (comparisonStale(event.error)) return view.engine.recover(id)
         const error = String(event.error)
         if (terminalComparison(event.error)) {
           if (old.comparison) view.engine.retire(id)
@@ -135,8 +139,11 @@ export function reviewCache(provider: ReturnType<typeof createRegistry>, provide
   function retire(id: string, mode: Mode, comparisonId: string, reason: ProviderError) {
     const view = views.get(mode), old = view?.entries.get(id)?.row
     if (!view || old?.comparison?.comparisonId !== comparisonId) return
-    view.engine.retire(id)
-    put(view, { tree: old.tree, error: String(reason) })
+    if (comparisonStale(reason)) view.engine.recover(id)
+    else {
+      view.engine.retire(id)
+      put(view, { tree: old.tree, error: String(reason) })
+    }
   }
   provider.retired.add(retire)
   activate("all")
@@ -165,6 +172,8 @@ export function reviewCache(provider: ReturnType<typeof createRegistry>, provide
     reconcile()
     const view = views.get(mode)!
     if (input.refresh) view.engine.refresh()
+    else if (input.stale && view.entries.get(input.stale.worktreeId)?.row.comparison?.comparisonId === input.stale.comparisonId)
+      view.engine.recover(input.stale.worktreeId)
     const progress = sample(view)
     const cursor = after?.startsWith(view.prefix) ? Number(after.slice(view.prefix.length)) : NaN
     const reset = !Number.isSafeInteger(cursor) || cursor < 0 || cursor > revision

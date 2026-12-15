@@ -1,3 +1,4 @@
+import { comparisonStale } from "../shared/comparison.ts"
 import type { Input, Method, Output, rpcId } from "../shared/rpc.ts"
 import type { Issue, IssueSummary } from "../shared/types.ts"
 import type { Mode } from "../shared/provider.ts"
@@ -60,6 +61,7 @@ export function connect(ctx: WindowContext, redraw: () => void) {
     }
     feed.autoOpen = info.autoOpen === true
     feed.tracking = info.tracking === true
+    scoped = info.scopedRecovery === true
     feed.autoOpenDirectory = info.autoOpenDirectory ?? ""
     feed.ready = true
   }
@@ -74,11 +76,18 @@ export function connect(ctx: WindowContext, redraw: () => void) {
   const reviewSync = ctx.CreateSignal<[Mode, boolean]>()
   let clientId: string | undefined, mode: Mode | undefined, after: string | undefined
   let generation = 0, reading = false, queued = false, force = false
+  let scoped = false
+  const expired = new Map<string, string>()
   let heartbeat: TaskHandle | undefined
-  function track(next: Mode, refresh = false) {
+  function track(next: Mode, refresh = false, stale?: Input<"track">["stale"]) {
     if (!feed.tracking) return
     clientId ??= ctx.GetService("System").RandomId()
+    if (stale && mode === next) {
+      if (scoped) expired.set(stale.worktreeId, stale.comparisonId)
+      else refresh = true
+    }
     if (mode !== next || refresh) {
+      expired.clear()
       if (mode !== next) feed.reviewError = ""
       trackFailures = 0
       generation++
@@ -100,21 +109,25 @@ export function connect(ctx: WindowContext, redraw: () => void) {
           epoch = generation
           const requested = mode!, refresh = force
           force = false
-          const page = await call("track", { clientId: clientId!, mode: requested, after, refresh })
+          const entry = expired.entries().next().value
+          const stale = entry && { worktreeId: entry[0], comparisonId: entry[1] }
+          const page = await call("track", { clientId: clientId!, mode: requested, after, refresh, ...(stale && { stale }) })
           if (epoch !== generation || !feed.ready) continue
+          if (stale && expired.get(stale.worktreeId) === stale.comparisonId) expired.delete(stale.worktreeId)
           if (!page.more) {
             trackFailures = 0
             if (feed.reviewError) { feed.reviewError = ""; redraw() }
           }
           reviewChanged.Fire(requested, page)
           if (epoch === generation) after = page.next
-          queued ||= page.more
+          queued ||= page.more || expired.size > 0
         } while (queued && feed.ready)
       } catch (reason) {
         // Keep the last good view. Rebuild the cursor after reconnect or a missed page.
         after = undefined
         if (epoch !== generation || !feed.ready) return
-        if (unavailable(reason) && trackFailures < registrationDelays.length) delay = registrationDelays[trackFailures++]
+        if (comparisonStale(reason)) { queued = false; delay = Math.min(8, 0.2 * 2 ** Math.min(trackFailures++, 6)) }
+        else if (unavailable(reason) && trackFailures < registrationDelays.length) delay = registrationDelays[trackFailures++]
         else feed.reviewError = String(reason)
         reviewSync.Fire(mode!, false)
       } finally {
@@ -125,6 +138,7 @@ export function connect(ctx: WindowContext, redraw: () => void) {
   }
   reconnected.Connect(() => {
     generation++
+    expired.clear()
     after = undefined
     if (mode) { reviewSync.Fire(mode, true); track(mode) }
   })
@@ -232,6 +246,11 @@ export function connect(ctx: WindowContext, redraw: () => void) {
       registrationFailures = 0
       backoff = 1
     } catch (error) {
+      if (comparisonStale(error)) {
+        retry = task.delay(backoff, () => { retry = undefined; refresh() })
+        backoff = Math.min(8, backoff * 2)
+        return
+      }
       feed.ready = false
       if (mode) reviewSync.Fire(mode, false)
       let delay = backoff

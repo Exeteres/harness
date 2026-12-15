@@ -262,3 +262,45 @@ test("reject unordered pages, cursor loops and mixed snapshots before publishing
     if (code === "COMPARISON_STALE") expect(calls.filter(c => c === "comparison.load")).toHaveLength(4)
   }
 })
+
+test("shared wider contexts deduplicate exact reads and retire across windows on provider stale", async () => {
+  const source = script.replace("length:1095", "length:1").replace("} else process.exit(2)", `}
+    else if (method === 'comparison.diff' && params.context === 13)
+      console.log(JSON.stringify({version,id,error:{code:'COMPARISON_STALE',message:'The comparison changed. Refresh the review.',retryable:true}}))
+    else if (method === 'comparison.diff') reply({format:'unified',patch:params.path+params.context,binary:false,truncated:false})`)
+  const { registry, calls } = fixture(source)
+  const warm = registry.warm
+  let ready = Promise.withResolvers<void>()
+  registry.warm = async (...args) => {
+    const result = await warm(...args)
+    setImmediate(ready.resolve)
+    return result
+  }
+  const cache = reviewCache(registry, registry.providerIds)
+  const page = (clientId: string) => cache.track({ clientId, mode: "all" })
+  try {
+    await ready.promise
+    const { tree, comparison } = page("one").rows[0]
+    const comparisonId = comparison!.comparisonId
+    const second = registry.location()
+    const read = (context = 12, path = "first", provider = second) => provider("comparison.diff", { comparisonId, path, context })
+    await Promise.all([read(), read(12, "first", registry), read()])
+    expect((await read()).patch).toBe("first12")
+    expect(calls.filter(c => c === "comparison.diff")).toHaveLength(1)
+    expect((await read(12, "last")).patch).toBe("last12")
+    ready = Promise.withResolvers<void>()
+    await expect(read(13)).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+    await expect(read()).rejects.toMatchObject({ code: "COMPARISON_STALE" })
+    expect(page("two").rows[0]).toEqual({ tree })
+    const report = { clientId: "one", mode: "all" as const, stale: { worktreeId: tree.worktreeId, comparisonId } }
+    cache.track(report)
+    cache.refresh(tree.worktreeId, "first")
+    await ready.promise
+    const next = page("two").rows[0].comparison!
+    expect(next.comparisonId).not.toBe(comparisonId)
+    expect(cache.track(report).rows[0].comparison).toEqual(next)
+    expect(calls.filter(c => c === "comparison.load")).toHaveLength(4)
+    await registry("comparison.diff", { comparisonId: next.comparisonId, path: "first", context: 12 })
+    expect(calls.filter(c => c === "comparison.diff")).toHaveLength(4)
+  } finally { await cache.close() }
+})

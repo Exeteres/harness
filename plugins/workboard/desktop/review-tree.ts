@@ -1,7 +1,7 @@
 import type { ChangedFile, Comparison, Mode, Worktree } from "../shared/provider.ts"
 import type { IssueSummary } from "../shared/types.ts"
 import type { ReviewRow } from "../shared/rpc.ts"
-import { fileTree, type FileNode } from "../review/file-tree.ts"
+import { fileTree } from "../review/file-tree.ts"
 import { conflict, type connect } from "./client.ts"
 
 export type ReviewTreeState = {
@@ -26,6 +26,16 @@ export type ReviewTreeActions = {
 type FileState = { canDiscard: boolean; workingStatus?: ChangedFile["status"]; oldPath?: string }
 type Listing = { comparison: Comparison; files: ChangedFile[] }
 type Entry = { loading?: boolean; error?: string; listing?: Listing }
+type Section = {
+  start: number
+  root: Worktree
+  key: string
+  open: boolean
+  count?: number
+  status?: string
+  retry?: boolean
+  content?: ReturnType<typeof content>
+}
 type Row = {
   key: string
   depth: number
@@ -52,6 +62,33 @@ const available = (tree: Worktree) => !tree.availability || tree.availability ==
 const name = (tree: Worktree) => tree.name || tree.root.split("/").filter(Boolean).at(-1) || `Saved · ${tree.worktreeId.slice(-8)}`
 const key = (...parts: string[]) => JSON.stringify(parts)
 const directoryKey = (id: string, path: string) => key(id, "directory", path)
+const describe = (root: Worktree) => [name(root), root.provider?.name, root.provider?.id, root.repositoryId, root.branch, root.root].filter(Boolean).join(" · ")
+
+function content(id: string, listing: Listing | undefined, discussions: Map<string, IssueSummary[]> | undefined,
+  query: string, folded: Set<string>, filtering: boolean, allocate: (path: string, depth: number) => number) {
+  const changes = new Map<string, ChangedFile>()
+  const notes = new Map(discussions)
+  for (const change of listing?.files ?? []) changes.set(change.path, change)
+  if (notes.size) for (const change of changes.values()) {
+    if (change.status !== "renamed" || !change.oldPath || changes.has(change.oldPath)) continue
+    const previous = notes.get(change.oldPath)
+    if (!previous) continue
+    notes.set(change.path, [...(notes.get(change.path) || []), ...previous])
+    notes.delete(change.oldPath)
+  }
+  const paths: string[] = []
+  for (const path of changes.keys()) if (!query || path.toLowerCase().includes(query)) paths.push(path)
+  for (const path of notes.keys()) if (!changes.has(path) && (!query || path.toLowerCase().includes(query))) paths.push(path)
+  let hidden: Set<string> | undefined
+  if (!filtering && folded.size) for (const item of folded) {
+    try {
+      const [owner, kind, path] = JSON.parse(item)
+      if (owner === id && kind === "directory") (hidden ??= new Set()).add(path)
+    } catch { /* ignore obsolete preference keys */ }
+  }
+  const tree = fileTree(paths, changes, hidden, allocate)
+  return { listing, changes, notes, ...tree }
+}
 
 // Keep saved discussions reachable after a file leaves the comparison or a root disappears.
 function inventory(trees: Worktree[], issues: IssueSummary[]) {
@@ -77,12 +114,19 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
   const preferences = ctx.GetService("Store").Value<{ expandedRoots?: string[]; foldedDirectories?: string[] }>("preferences", {})
   const filter = ctx.CreateEditor("")
   const cache = new Map<string, Entry>()
-  let settled = 0
+  let settled = 0, revision = 0
+  let previous: unknown[] = [], sections: Section[] = [], count = 0
+  let source: Worktree[] | undefined, issues: IssueSummary[] | undefined, sorted: ReturnType<typeof inventory> | undefined
   let mode: Mode | undefined, selection = "", error = "", version = 0
-  let focus: string | undefined
+  let focus: number | undefined
+  let visible: { first: number; last: number } | undefined
+  let pending: { index: number; key: string; remount?: boolean } | undefined
+  let restore: typeof pending
+  let serial = 1, bases = new Map<string, Map<string, number>>()
   filter.Changed.Connect(redraw)
 
   function invalidate(worktreeId?: string) {
+    revision++
     if (worktreeId) cache.delete(worktreeId)
     else cache.clear()
     redraw()
@@ -112,14 +156,12 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
         entry.error = String(reason)
       } finally {
         entry.loading = false
-        if (cache.get(worktreeId) === entry) { settled++; redraw() }
+        if (cache.get(worktreeId) === entry) { settled++; revision++; redraw() }
       }
     })
   }
 
-  function menu(tree: Worktree, node: FileNode, file: ChangedFile | undefined, issues: IssueSummary[]) {
-    const { path, directory } = node
-    const anchorKey = key(tree.worktreeId, directory ? "directory" : "file", path)
+  function menu(tree: Worktree, path: string, directory: boolean, anchorKey: string, file: ChangedFile | undefined, issues: IssueSummary[]) {
     return (event?: UiEvent) => task.spawn(async () => {
       try {
         const absolute = !!tree.root && !path.startsWith("/") && !path.split("/").includes("..")
@@ -164,19 +206,27 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
 
   function render(state: ReviewTreeState): UiNode {
     const { trees, tree, file, comparison, files } = state
-    const { roots, discussions } = inventory(trees, client.feed.issues)
-    const expanded = new Set(preferences.Get().expandedRoots)
-    const folded = new Set(preferences.Get().foldedDirectories)
+    if (!sorted || source !== trees || issues !== client.feed.issues) {
+      source = trees
+      issues = client.feed.issues
+      sorted = inventory(trees, issues)
+      if (cache.size) {
+        const onlineIds = new Set(trees.filter(available).map(t => t.worktreeId))
+        for (const id of cache.keys()) if (!onlineIds.has(id)) cache.delete(id)
+      }
+    }
+    const { roots, discussions } = sorted
+    const prefs = preferences.Get()
+    const expanded = new Set(prefs.expandedRoots)
+    const folded = new Set(prefs.foldedDirectories)
     const query = filter.Text().trim().toLowerCase()
-    const rows: Row[] = []
     if (mode !== state.mode) { cache.clear(); mode = state.mode }
-    const onlineIds = new Set(trees.filter(available).map(t => t.worktreeId))
-    for (const id of cache.keys()) if (!onlineIds.has(id)) cache.delete(id)
     if (![...cache.values()].some(entry => entry.loading)) settled = 0
     if (!state.tracked && tree && comparison?.mode === mode && available(tree)) {
       cache.set(tree.worktreeId, { listing: { comparison, files } })
     }
     const active = tree && file ? key(tree.worktreeId, "file", file.path) : ""
+    const reveal = !!active && active !== selection
     if (active !== selection) {
       selection = active
       if (active && tree && file) {
@@ -184,7 +234,6 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
         expanded.add(tree.worktreeId)
         const parts = file.path.split("/")
         for (let i = 1; i < parts.length; i++) folded.delete(directoryKey(tree.worktreeId, parts.slice(0, i).join("/")))
-        focus = active
         if (!opened || folded.size !== before) task.defer(save)
       }
     }
@@ -196,95 +245,163 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
       if (!set.delete(id)) set.add(id)
       save()
     }
-    for (const root of roots) {
+    // The tracked feed replaces trees on each changed page. Footer ticks,
+    // scrolling and inspector redraws do not change the virtual list.
+    const inputs = [sorted, state.tracked, mode, revision, client.feed.ready, query, JSON.stringify([...expanded]),
+      JSON.stringify([...folded]), !state.tracked && comparison, !state.tracked && files]
+    if (inputs.some((value, i) => value !== previous[i])) {
+      pending = restore
+      restore = undefined
+      sections = []
+      count = 0
+      const old = bases
+      bases = new Map()
+      for (const root of roots) append(root, old.get(root.worktreeId))
+      previous = inputs
+      version++
+    }
+    const current = sections, length = count
+    function append(root: Worktree, prior: Map<string, number> | undefined) {
       const id = root.worktreeId
       const online = available(root)
       const supported = !root.provider || root.provider.modes.includes(state.mode)
       if (!state.tracked && expanded.has(id) && online && supported && !cache.has(id) && client.feed.ready) load(root, state.mode)
       const warm = state.tracked?.get(id)
-      const entry: Entry | undefined = state.tracked ? {
-        error: warm?.error, loading: !warm?.files,
-        listing: online && supported && warm?.comparison?.mode === mode && warm.files
-          ? { comparison: warm.comparison, files: warm.files } : undefined,
-      } : cache.get(id)
-      const listing = entry?.listing
-      const changes = new Map(listing?.files.map(change => [change.path, change]))
-      const notes = new Map(discussions.get(id))
-      for (const change of changes.values()) {
-        if (change.status !== "renamed" || !change.oldPath || changes.has(change.oldPath)) continue
-        const previous = notes.get(change.oldPath)
-        if (!previous) continue
-        notes.set(change.path, [...(notes.get(change.path) || []), ...previous])
-        notes.delete(change.oldPath)
-      }
-      const description = [name(root), root.provider?.name, root.provider?.id, root.repositoryId, root.branch, root.root].filter(Boolean).join(" · ")
-      const matches = description.toLowerCase().includes(query)
-      const paths = [...new Set([...changes.keys(), ...notes.keys()])].filter(path => matches || path.toLowerCase().includes(query))
-      if (!matches && !paths.length) continue
-      const open = expanded.has(id) || (!matches && paths.length > 0)
-      rows.push({ key: key(id), depth: 0, title: name(root), help: `${description} · ${root.availability ?? "available"}`,
-        icon: "branch", available: online, count: listing?.files.length, expanded: open, selected: tree?.worktreeId === id && (!file || !open),
-        press: () => toggle(expanded, id) })
-      if (!open) continue
-      const status = !online ? "Worktree unavailable" : !supported ? `Mode unavailable: ${state.mode}` : entry?.error ||
-        (entry?.loading ? "Loading…" : listing && !paths.length ? "No changes" : "")
-      if (status) rows.push({ key: key(id, "status"), depth: 1, title: entry?.error ? `Retry · ${status}` : status,
-        help: status, color: entry?.error ? "status-danger" : "text-weak",
-        press: entry?.error ? () => state.tracked ? client.track(state.mode, true) : invalidate(id) : undefined })
+      const entry = state.tracked ? undefined : cache.get(id)
+      const listing = online && supported && warm?.comparison?.mode === state.mode && warm.files
+        ? { comparison: warm.comparison, files: warm.files } : entry?.listing
+      const matches = !query || describe(root).toLowerCase().includes(query)
+      const section: Section = { root, key: key(id), start: count, count: listing?.files.length, open: expanded.has(id) || !matches }
+      if (!section.open) { sections.push(section); count++; return }
+      const notes = discussions.get(id)
+      if (!matches && !listing?.files.length && !notes?.size) return
+      // Reserve a range per leaf, not a string per directory. The same leaf
+      // and depth keep their key even if a folded sibling shifts the row.
+      const ids = new Map<string, number>()
+      const index = content(id, listing, notes, matches ? "" : query, folded, !!query, (path, depth) => {
+        const base = prior?.get(path) ?? serial
+        if (base === serial) serial += depth + 1
+        ids.set(path, base)
+        return base
+      })
+      if (ids.size) bases.set(id, ids)
+      if (!matches && !index.count) return
+      section.content = index
+      const failure = warm?.error || entry?.error
+      section.status = !online ? "Worktree unavailable" : !supported ? `Mode unavailable: ${state.mode}` : failure ||
+        ((state.tracked ? !warm?.files : entry?.loading) ? "Loading…" : listing && !index.count ? "No changes" : "")
+      section.retry = !!failure
+      sections.push(section)
+      count += 1 + Number(!!section.status) + index.count
+    }
 
-      function visit(nodes: FileNode[], depth: number): Color | undefined {
-        let color: Color | undefined
-        for (const node of nodes) {
-          const path = node.path
-          if (node.directory) {
-            const dir = directoryKey(id, path)
-            const opened = !!query || !folded.has(dir)
-            const press = () => toggle(folded, dir)
-            const row: Row = { key: dir, depth, title: node.name, help: path, icon: opened ? "folder-open" : "folder",
-              expanded: opened, press, menu: menu(root, node, undefined, []) }
-            rows.push(row)
-            const start = rows.length
-            row.color = visit(node.children, depth + 1)
-            if (!opened) rows.length = start
-            if (row.color && color !== "status-danger") color = row.color
-            continue
-          }
-          const change = changes.get(path), issues = notes.get(path) ?? []
-          const item = key(id, "file", path)
-          const press = () => {
-            if (change && listing) actions.select(root, listing.comparison, listing.files, change)
-            else if (issues.length) actions.openIssue(issues[0])
-          }
-          if (change) color = change.status === "conflicted" ? "status-danger" : color || "status-warning"
-          const help = `${change?.status ?? "Saved review"} · ${path}${change?.oldPath ? `\nFrom ${change.oldPath}` : ""}`
-          rows.push({ key: item, depth, title: node.name, help, icon: `file:${node.name}`, selected: active === item,
-            status: change?.status, issues, press, menu: menu(root, node, change, issues) })
+    let cursor = 0
+    function sectionAt(index: number) {
+      if (index < current[cursor].start || current[cursor + 1]?.start <= index) {
+        let low = 0, high = current.length
+        while (low + 1 < high) {
+          const mid = (low + high) >>> 1
+          if (current[mid].start <= index) low = mid
+          else high = mid
         }
-        return color
+        cursor = low
       }
-      visit(fileTree(paths), 1)
+      return current[cursor]
+    }
+    function offset(section: Section, index: number) {
+      return index - section.start - (section.status ? 2 : 1)
+    }
+    // Rune uses the virtual key for focus. Keep it identical to the frame,
+    // menu anchor without constructing a row or serializing ancestor paths.
+    let firstDir = 0, afterDir = 0, base = 0
+    function rowKey(index: number) {
+      if (index >= firstDir && index < afterDir) return "dir:" + (base + index)
+      const section = sectionAt(index)
+      if (index === section.start) return section.key
+      const i = offset(section, index)
+      if (i < 0) return key(section.root.worktreeId, "status")
+      const range = section.content!.range(i), start = index - i
+      firstDir = start + range.start
+      afterDir = start + range.end
+      base = range.base - start
+      return index < afterDir ? "dir:" + (base + index) : key(section.root.worktreeId, "file", range.path)
+    }
+    function depthAt(index: number) {
+      const section = sectionAt(index)
+      if (index === section.start) return 0
+      const i = offset(section, index)
+      return i < 0 ? 1 : section.content!.depthAt(i)
+    }
+    function materialize(index: number): Row {
+      const section = sectionAt(index), { root, open, status, retry } = section
+      const id = root.worktreeId
+      if (index === section.start) return { key: section.key, depth: 0, title: name(root), help: `${describe(root)} · ${root.availability ?? "available"}`,
+        icon: "branch", available: available(root), count: section.count, expanded: open, selected: tree?.worktreeId === id && (!file || !open),
+        press: () => toggle(expanded, id) }
+      const i = offset(section, index)
+      if (i < 0) return { key: key(id, "status"), depth: 1, title: retry ? `Retry · ${status}` : status!, help: status!,
+        color: retry ? "status-danger" : "text-weak", press: retry ? () => state.tracked ? client.track(state.mode, true) : invalidate(id) : undefined }
+      const { pathAt, depthAt, colorAt, changes, notes, listing } = section.content!
+      const path = pathAt(i), depth = depthAt(i)
+      if (path.endsWith("/")) {
+        const dir = path.slice(0, -1), saved = directoryKey(id, dir), opened = !!query || !folded.has(saved), item = rowKey(index)
+        return { key: item, depth, title: dir.slice(dir.lastIndexOf("/") + 1), help: dir, icon: opened ? "folder-open" : "folder",
+          expanded: opened, color: colorAt(i), press: () => toggle(folded, saved), menu: menu(root, dir, true, item, undefined, []) }
+      }
+      const item = key(id, "file", path), title = path.slice(path.lastIndexOf("/") + 1), change = changes.get(path), issues = notes.get(path) ?? []
+      const press = () => {
+        if (change && listing) actions.select(root, listing.comparison, listing.files, change)
+        else if (issues.length) actions.openIssue(issues[0])
+      }
+      const help = `${change?.status ?? "Saved review"} · ${path}${change?.oldPath ? `\nFrom ${change.oldPath}` : ""}`
+      return { key: item, depth, title, help, icon: `file:${title}`, selected: active === item,
+        status: change?.status, issues, press, menu: menu(root, path, false, item, change, issues) }
     }
 
     function navigate(index: number, keyName?: string) {
-      const row = rows[index]
+      const row = materialize(index)
       if (keyName === "shift+F10" || keyName === "ContextMenu") return row.menu?.()
-      if ((keyName === "ArrowLeft" && row.expanded) || (keyName === "ArrowRight" && row.expanded === false)) return row.press?.()
+      if ((keyName === "ArrowLeft" && row.expanded) || (keyName === "ArrowRight" && row.expanded === false)) {
+        focus = index
+        restore = { index, key: row.key, remount: true }
+        return row.press?.()
+      }
       let next = index
       if (keyName === "Home") next = 0
-      if (keyName === "End") next = rows.length - 1
-      if (keyName === "ArrowLeft" && row.depth) while (next > 0 && rows[next].depth >= row.depth) next--
-      if (keyName === "ArrowRight" && row.expanded && rows[index + 1]?.depth > row.depth) next++
+      if (keyName === "End") next = length - 1
+      if (keyName === "ArrowLeft" && row.depth) while (next > 0 && depthAt(next) >= row.depth) next--
+      if (keyName === "ArrowRight" && row.expanded && index + 1 < length && depthAt(index + 1) > row.depth) next++
       if (keyName === "ArrowUp") next--
       if (keyName === "ArrowDown") next++
-      while (rows[next] && !rows[next].press) next += keyName === "End" || keyName === "ArrowUp" ? -1 : 1
-      if (!rows[next]) return
-      focus = rows[next].key
+      while (next >= 0 && next < length && !materialize(next).press) next += keyName === "End" || keyName === "ArrowUp" ? -1 : 1
+      if (next < 0 || next >= length) return
+      pending = { index: next, key: rowKey(next) }
+      focus = next
       redraw()
-      task.defer(() => ctx.GetService("Layout").Focus(rows[next].key))
+      if (!visible || (next >= visible.first && next < visible.last)) focusPending()
+    }
+
+    // A scroll request is consumed during layout. Focusing offscreen keys
+    // before Rune has mounted the destination leaves focus on the old row.
+    function focusPending() {
+      const request = pending
+      if (!request) return
+      task.defer(() => {
+        if (pending !== request || current !== sections) return
+        pending = undefined
+        ctx.GetService("Layout").Focus(request.key)
+      })
+    }
+    function onVisibleRows({ first, last }: UiEvent) {
+      if (current !== sections || first === undefined || last === undefined) return
+      visible = { first, last }
+      if (pending && !pending.remount && pending.index >= first && pending.index < last) focusPending()
     }
 
     function renderRow(index: number) {
-      const row = rows[index]
+      const row = materialize(index)
+      // Folding can remount the focused row without changing the visible range.
+      if (current === sections && pending?.remount && pending.index === index && pending.key === row.key) focusPending()
       const compact = state.compact
       const parts: UiNode[] = []
       if (row.expanded !== undefined) parts.push(ui.icon(row.expanded ? "chevron-down" : "chevron-right", { size: 16, color: "icon-weak" }))
@@ -314,14 +431,20 @@ export function reviewTree(ctx: WindowContext, client: ReturnType<typeof connect
         focusable: !!row.press, onPress: row.press, onContextMenu: row.menu,
         keys: ["ArrowUp", "ArrowDown", "ArrowRight", "ArrowLeft", "Home", "End", "ContextMenu", "shift+F10"], onKey: e => navigate(index, e.keyName) }, parts)
     }
-    const scroll = rows.findIndex(row => row.key === focus)
+    let scroll = focus ?? -1
+    if (reveal && tree && file) {
+      const section = current.find(item => item.root.worktreeId === tree.worktreeId)
+      const i = section?.content?.fileIndex(file.path) ?? -1
+      if (section && i >= 0) scroll = section.start + (section.status ? 2 : 1) + i
+    }
     // Only explicit navigation should scroll the tree, not inventory updates.
     if (scroll >= 0) focus = undefined
     return ui.col({ grow: 1, minH: 0, minW: 0, gap: 5, role: "region", label: "Worktrees and changed files" }, [
       ui.field({ editor: filter, minW: 0, w: "full", placeholder: "Filter tree…", label: "Filter worktrees and files", clearable: true }),
       error ? ui.text(error, { size: 12, color: "status-danger" }) : null,
-      rows.length ? ui.virtualList({ count: rows.length, grow: 1, minH: 0, minW: 0, estimatedRowHeight: 22, version: ++version,
-        rowKey: i => rows[i].key, scrollToIndex: scroll < 0 ? undefined : scroll, renderRow })
+      length ? ui.virtualList({ count: length, grow: 1, minH: 0, minW: 0, estimatedRowHeight: 22,
+        version: JSON.stringify([version, !!state.compact, tree?.worktreeId, active]),
+        rowKey, onVisibleRows, scrollToIndex: scroll < 0 || scroll >= length ? undefined : scroll, renderRow })
         : state.emptyMessage === "" ? null : ui.text(state.emptyMessage ?? (query ? "No worktrees match your filter." : "No worktrees found."), { size: 12, color: "text-weak" }),
     ])
   }

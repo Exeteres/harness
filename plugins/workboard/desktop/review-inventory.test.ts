@@ -506,7 +506,8 @@ test("resize keeps one tree left of the inspector or above it, with keyboard foc
     expect(file.props.selected).toBe(true)
     file.props.onKey({ keyName: "ArrowLeft" })
     await h.flush()
-    expect(h.focus).toHaveBeenLastCalledWith(JSON.stringify([target.worktreeId, "directory", "lib"]))
+    const parent = nodes.find(n => n.props?.help === "lib" && n.props.focusable)
+    expect(h.focus).toHaveBeenLastCalledWith(parent.props.key)
   }
   expect(h.calls.filter(c => c.method === "diff")).toHaveLength(1)
 })
@@ -650,7 +651,7 @@ test("global inventory isolates missing descriptors, optional capabilities, and 
   expect(h.find(JSON.stringify(["west:a:1"]))).toBeUndefined()
   expect(h.find("folder-open")).toBeDefined()
   h.filter("")
-  h.row("directory", "lib").onPress()
+  h.nodesFor().find(n => n.props?.help === "lib" && n.props.focusable).props.onPress()
   expect(h.find("folder")).toBeDefined()
   expect(h.find("mode:unstaged")).toBeUndefined()
   h.find("mode:staged").onPress()

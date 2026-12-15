@@ -81,10 +81,13 @@ test("follow a declared rename but never a copy or a different comparison scope"
 })
 
 test("tree keeps full identities even for file-to-directory changes", () => {
-  const nodes = fileTree(["file", "src/file", "src/file", "src", "src/sub/file"])
-  expect(nodes.map(n => n.path)).toEqual(["src", "file", "src"])
-  expect(nodes[0].children.map(n => n.path)).toEqual(["src/sub", "src/file"])
-  expect(nodes[0].children[0].children[0].path).toBe("src/sub/file")
+  const paths = new Set(["file", "src/file", "src/file", "src", "src/sub/file"])
+  const nodes = fileTree(paths, new Map())
+  expect(Array.from({ length: nodes.count }, (_, i) => nodes.pathAt(i))).toEqual(["src/", "src/sub/", "src/sub/file", "src/file", "file", "src"])
+  expect(nodes.depthAt(2)).toBe(3)
+  const folded = fileTree(paths, new Map([["src/sub/file", { path: "src/sub/file", status: "conflicted" }]]), new Set(["src"]))
+  expect(Array.from({ length: folded.count }, (_, i) => folded.pathAt(i))).toEqual(["src/", "file", "src"])
+  expect(folded.colorAt(0)).toBe("status-danger")
 })
 
 test("syntax isolates versions, resets between hunks and never changes selected source", () => {

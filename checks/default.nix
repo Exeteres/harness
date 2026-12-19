@@ -64,16 +64,10 @@
     desktop.enable = false;
     settings.default_agent = "plan";
   } [];
-  workshopPlugin = import ../plugins/workshop {
-    inherit pkgs;
-    configFile = "/run/workshop-test.json";
-  };
   full =
     profile pkgs {
       enable = true;
       workboard.review.providers.example.command = ["/run/example-provider" "arg with spaces"];
-      workshop.enable = true;
-      workshop.configFile = "/run/workshop-test.json";
     } [
       exetrouter.homeManagerModules.default
       {
@@ -113,10 +107,6 @@ in {
     test -s ${withoutBoard.home.path}/share/opencode-rune/plugins/exetrouter-dashboard/plugin.toml
     touch "$out"
   '';
-  workshop = import ./workshop.nix {
-    inherit pkgs;
-    plugin = workshopPlugin;
-  };
   cli = assert !disabled.programs.opencode.enable;
   assert !(disabled.xdg.configFile ? "opencode/AGENTS.md");
     pkgs.runCommand "harness-cli" {nativeBuildInputs = [pkgs.jq];} ''
@@ -136,10 +126,8 @@ in {
   desktop = pkgs.runCommand "harness-desktop" {nativeBuildInputs = [pkgs.jq];} ''
     profile=${full.home.path}
     config=${full.home-files}/.config/opencode
-    test -x "$profile/bin/yc"
-    test -x "$profile/bin/scrcpy"
-    jq -e --arg workshop "${workshopPlugin}" '
-      .plugins | length == 3 and index($workshop) != null and
+    jq -e '
+      .plugins | length == 2 and
         any(.[] | objects; (.package | contains("exetrouter-opencode-server")) and
           .options.exrConfig == "/home/harness/.config/exr/connections/selected.json")
     ' "$config/opencode.json"
@@ -152,7 +140,6 @@ in {
     done
     grep -F -- '--plugin-dir' "$profile/bin/opencode-desktop"
     grep -F EXR_RUNE_BINARY "$profile/bin/opencode-desktop"
-    cmp ${../plugins/workshop/server/guidance.md} ${workshopPlugin}/guidance.md
     test -x "$profile/bin/opencode-desktop"
     test -x "$profile/bin/opencode"
     find -L "$profile/share/applications" -name '*.desktop' -exec grep -l 'Exec=.*opencode-desktop' {} + | grep .

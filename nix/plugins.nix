@@ -11,11 +11,6 @@ exrPlugin: {
     inherit pkgs;
     inherit (config.programs.harness.workboard) review;
   };
-  workshop = config.programs.harness.workshop;
-  workshopPlugin = import ../plugins/workshop {
-    inherit pkgs;
-    inherit (workshop) configFile;
-  };
 in {
   options.programs.harness.workboard = with lib; {
     enable = mkOption {
@@ -69,22 +64,11 @@ in {
     };
   };
 
-  options.programs.harness.workshop = {
-    enable = lib.mkEnableOption "the Workshop plugin and its tools";
-    configFile = lib.mkOption {
-      type = lib.types.nullOr (lib.types.strMatching "/.+");
-      default = null;
-      description = "Absolute runtime path to the Workshop controller JSON. Falls back to WORKSHOP_CONFIG.";
-    };
-  };
-
   config = lib.mkIf config.programs.harness.enable {
-    home.packages = lib.mkIf workshop.enable (with pkgs; [yandex-cloud git openssh rsync scrcpy util-linux coreutils]);
     programs.opencode =
       {
         settings.plugins =
           lib.optional config.programs.harness.workboard.enable (toString workboardPlugin)
-          ++ lib.optional workshop.enable (toString workshopPlugin)
           ++ lib.optional (!managed) (toString exrPlugin);
       }
       // lib.optionalAttrs hasExrModule {

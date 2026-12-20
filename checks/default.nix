@@ -117,6 +117,7 @@ in {
       test ! -e "$profile/bin/scrcpy"
       export HOME="$TMPDIR"
       "$profile/bin/opencode" --version
+      "$profile/bin/openspec" --version
       cmp ${../assets/_AGENTS.md} "$config/AGENTS.md"
       jq -e '.default_agent == "plan" and (.plugins | length == 2 and any(contains("exetrouter-opencode-server")))' "$config/opencode.json"
       workboard=$(jq -er '.plugins[] | select(contains("opencode-workboard-plugin"))' "$config/opencode.json")

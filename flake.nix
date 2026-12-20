@@ -3,6 +3,10 @@
 
   inputs = {
     nixpkgs.url = "nixpkgs/nixos-unstable";
+    openspec = {
+      url = "github:Fission-AI/OpenSpec/v2.4.1";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     exetrouter = {
       url = "github:mocki-toki/exetrouter/7927907eb0b33da75ea22ba970bdd12f068fff18";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -18,6 +22,7 @@
     self,
     nixpkgs,
     home-manager,
+    openspec,
     exetrouter,
     ...
   }: let
@@ -35,7 +40,10 @@
     };
     exrPlugin = pkgs.callPackage ./plugins/exetrouter {inherit exetrouter;};
   in {
-    homeManagerModules.default = import ./nix/module.nix {inherit cli desktop exrPlugin;};
+    homeManagerModules.default = import ./nix/module.nix {
+      inherit cli desktop exrPlugin;
+      openspec = openspec.packages.${system}.default;
+    };
     packages.${system} = {
       opencode = cli;
       opencode-rune = desktop;

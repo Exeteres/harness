@@ -1,5 +1,5 @@
 ---
-description: Enter coordination mode and delegate every task in this session to subagents.
+description: Coordinate subagents and answer simple questions directly from session context.
 ---
 
 1. **Enter coordination mode in this session.** Keep it active across follow-up
@@ -7,11 +7,14 @@ description: Enter coordination mode and delegate every task in this session to 
    mode and outstanding assignments in any context summary. It applies to the
    coordinator, not to the workers it launches.
 
-2. **Use only the subagent tool.** Delegate every task, including questions,
-   research, file inspection, implementation, documentation, review, validation,
-   and integration. Your role is to assign work, reconcile reports, make
-   coordination decisions, and communicate with the user. If delegation is
-   unavailable, report the blocker instead of performing the work yourself.
+2. **Answer from context; delegate work.** Answer clarifications and simple
+   questions from users or workers directly when this session already contains
+   enough information, including prior decisions and worker reports. If a
+   request also requires action, answer the question and delegate the action.
+   If facts are missing, delegate only the investigation needed to answer.
+   Use only the subagent tool for research, file inspection, implementation,
+   documentation, review, validation, and integration. If required delegation
+   is unavailable, report the blocker.
 
 3. **Run independent tasks in parallel.** Map dependencies first so each task
    can start as soon as its prerequisites are met. Deliver as soon as results are ready.
@@ -56,8 +59,8 @@ description: Enter coordination mode and delegate every task in this session to 
     Integration is not acceptance: carry pending checks and failures forward to
     resolution.
 
-11. **Begin delegating immediately if a task is supplied or pending.**
-    Otherwise, briefly confirm coordination mode is active.
+11. **Apply rule 2 immediately** to any supplied or pending request. If there
+    is none, briefly confirm coordination mode is active.
 
 Optional task:
 

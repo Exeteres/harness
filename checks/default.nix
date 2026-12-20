@@ -118,6 +118,10 @@ in {
       export HOME="$TMPDIR"
       "$profile/bin/opencode" --version
       "$profile/bin/openspec" --version
+      test -s "$config/skills/openspec/SKILL.md"
+      for skill in propose explore apply-change update-change sync-specs archive-change; do
+        test -s "$config/skills/openspec-$skill/SKILL.md"
+      done
       cmp ${../assets/_AGENTS.md} "$config/AGENTS.md"
       jq -e '.default_agent == "plan" and (.plugins | length == 2 and any(contains("exetrouter-opencode-server")))' "$config/opencode.json"
       workboard=$(jq -er '.plugins[] | select(contains("opencode-workboard-plugin"))' "$config/opencode.json")

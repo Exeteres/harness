@@ -1,5 +1,6 @@
 """Worker side of a single Workshop sync. Uses only Python's standard library."""
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -10,14 +11,74 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 STATE = Path.home() / ".local/state/workshop-sync"
 
 
-def directory(root, create):
-    # OS Login owns /home/<login>; SSH commands run as workshop. Grant traversal
-    # only, never ownership or listing of the login home or its existing files.
+def owned_directory(path, created, mode=None, stack=None):
+    """Only tighten a directory we created and can still identify."""
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(path)
+    if (
+        info.st_uid == 0
+        and info.st_mode & stat.S_ISVTX
+        and path in (Path("/tmp"), Path("/var/tmp"))
+    ):
+        return
+    unsafe = info.st_mode & 0o022
+    if (
+        not created
+        and not unsafe
+        and (mode is None or (mode & 0o700 == 0o700 and info.st_mode & 0o777 == mode))
+    ):
+        return
+    # Keep provenance on the inode itself: a path or inode number alone can
+    # later refer to an unrelated directory. No files in the workspace.
+    marker = "user.workshop.created"
+    identity = hashlib.sha256(os.fsencode(path)).digest()
+    managed = info.st_uid == os.getuid() and not path.is_mount()
+    if managed and not created:
+        try:
+            managed = os.getxattr(path, marker, follow_symlinks=False) == identity
+        except OSError:
+            managed = False
+    if not managed:
+        if unsafe:
+            raise ValueError(
+                f"Unsafe writable directory {path}; cannot prove Workshop ownership. "
+                "Have its owner verify it and remove group/other write access (chmod go-w), or sync from a new path."
+            )
+        return
+    final = info.st_mode & 0o755
+    if mode is not None:
+        final &= mode
+    # A read-only source directory still needs owner write while installing.
+    temporary = final | 0o700 if stack is not None else final
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not os.path.samestat(info, os.fstat(fd)):
+            raise ValueError(f"Directory changed during synchronization: {path}")
+        if created:
+            try:
+                os.setxattr(fd, marker, identity)
+            except OSError as error:
+                # Without xattrs, future unsafe modes need owner intervention.
+                if error.errno != errno.ENOTSUP:
+                    raise
+        if temporary != final:
+            saved = os.dup(fd)
+            stack.callback(os.close, saved)
+            stack.callback(os.fchmod, saved, final)
+        if stat.S_IMODE(info.st_mode) != temporary:
+            os.fchmod(fd, temporary)
+    finally:
+        os.close(fd)
+
+
+def directory(root, create, mode=None, stack=None):
     if not root.is_absolute() or len(root.parts) < 3 or ".." in root.parts:
         raise ValueError("Expected an absolute project path")
     if (
@@ -31,9 +92,18 @@ def directory(root, create):
         current /= part
         if current.is_symlink():
             raise ValueError(f"Refusing symlink directory: {current}")
+        created = False
         if create and not current.exists():
+            initial = (
+                (mode | 0o700) & 0o755
+                if current == root and mode is not None
+                else 0o755
+            )
             try:
-                current.mkdir()
+                current.mkdir(mode=initial)
+                created = True
+            except FileExistsError:
+                pass
             except PermissionError:
                 if (
                     current.parts[1] != "home"
@@ -44,22 +114,22 @@ def directory(root, create):
                 # Another checkout may be creating the same parent concurrently.
                 with tempfile.TemporaryDirectory(dir=STATE) as temp:
                     parent = Path(temp) / "parent"
-                    parent.mkdir(mode=0o755)
+                    parent.mkdir(mode=initial)
                     result = subprocess.run(
                         ["sudo", "-n", "mv", "-Tn", "--", parent, current], check=False
                     )
                     if result.returncode or current.is_symlink():
                         raise PermissionError(current) from None
-        if not current.is_dir():
-            raise NotADirectoryError(current)
-        if (
-            not os.access(current, os.X_OK)
-            and current.parts[1] == "home"
-            and len(current.parts) == 3
-        ):
-            subprocess.run(
-                ["sudo", "-n", "setfacl", "-m", "u:workshop:--x", "--", current],
-                check=True,
+                    created = not parent.exists()
+        owned_directory(
+            current,
+            created,
+            mode if current == root else None,
+            stack if current == root else None,
+        )
+        if not os.access(current, os.X_OK):
+            raise PermissionError(
+                f"Cannot traverse {current}; ask the owner to grant workshop traversal or use a different checkout path"
             )
 
 
@@ -122,7 +192,7 @@ def validate(root, old, files):
     return shared
 
 
-def apply(root, state, files, pins):
+def apply(root, state, files, pins, modes, stack):
     manifest = state / "manifest.json"
     pending = state / "pending.json"
     old = json.loads(manifest.read_text()) if manifest.exists() else {}
@@ -148,6 +218,11 @@ def apply(root, state, files, pins):
         if sys.stdin.buffer.readline() != b"commit\n":
             raise ValueError("Transfer interrupted before commit")
         shared = validate(root, old, files)
+        for name in sorted(old.keys() | files.keys()):
+            if (old.get(name) in ("d", "shared") or files.get(name) == "d") and kind(
+                root / name
+            ) == "d":
+                owned_directory(root / name, False, modes.get(name, 0o755), stack)
         for name in shared & files.keys():
             files[name] = "shared"
         # A disconnect during installation leaves a recoverable ownership union.
@@ -167,7 +242,10 @@ def apply(root, state, files, pins):
         for name in sorted(files):
             dest = root / name
             if files[name] in {"d", "shared"}:
-                dest.mkdir(exist_ok=True)
+                if not dest.exists():
+                    mode = modes.get(name, 0o755)
+                    dest.mkdir(mode=(mode | 0o700) & 0o755)
+                    owned_directory(dest, True, mode, stack)
             elif kind(stage / name) is not None:
                 (stage / name).replace(dest)
                 changed += 1
@@ -286,7 +364,22 @@ def dependencies(specs, reuse, state):
     return ["--setenv=" + entry for entry in env]
 
 
+def launch(command):
+    rc = subprocess.call(command, stdin=subprocess.DEVNULL, stdout=sys.stderr)
+    if rc:
+        # systemd-run can reject the executable before a unit even exists.
+        unit = next(
+            arg.removeprefix("--unit=") for arg in command if arg.startswith("--unit=")
+        )
+        subprocess.run(["logger", "-t", "workshop-" + unit, "WS-REJECT"], check=False)
+        print(f"Workshop: launch failed for {unit}", file=sys.stderr)
+    return rc
+
+
 def main():
+    os.umask(0o022)
+    if sys.argv[1:]:
+        return launch(sys.argv[1:])
     request = json.loads(sys.stdin.buffer.readline())
     root = Path(request["root"])
     state = STATE / hashlib.sha256(os.fsencode(root)).hexdigest()
@@ -311,14 +404,14 @@ def main():
             directory(root, create=False)
             options = dependencies(specs, True, state)
         else:
-            directory(root, create=True)
-            options = dependencies(specs, False, state)
-            apply(root, state, request["files"], pins)
+            modes = request.get("modes", {})
+            with ExitStack() as stack:
+                directory(root, True, modes.get("", 0o755), stack)
+                options = dependencies(specs, False, state)
+                apply(root, state, request["files"], pins, modes, stack)
         if request["launch"]:
             request["launch"][2:2] = options
-            return subprocess.call(
-                request["launch"], stdin=subprocess.DEVNULL, stdout=sys.stderr
-            )
+            return launch(request["launch"])
     return 0
 
 

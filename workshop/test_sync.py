@@ -73,7 +73,8 @@ def check(base):
         write(repo / path)
     (repo / "src/empty").mkdir()
     (repo / "link").symlink_to("src/original")
-    (repo / "src/original").chmod(0o755)
+    (repo / "src/original").chmod(0o770)
+    (repo / "src").chmod(0o700)
     with concurrent.futures.ThreadPoolExecutor(3) as pool:
         list(pool.map(lambda p: call("sync", p), [repo, linked, plain]))
     for directory, expected in (
@@ -101,6 +102,17 @@ def check(base):
         b"next-ignored",
     }, paths
     call("test", "-x", repo / "src/original")
+    assert (
+        call("stat", "-c", "%a", base, repo, repo / "src", repo / "src/original")
+        == b"755\n755\n700\n750"
+    )
+    call("chmod", "g+w", base, repo, repo / "src")
+    call("sync", repo)
+    assert call("stat", "-c", "%a", base, repo, repo / "src") == b"755\n755\n700"
+    call("mkdir", "-m", "0775", base / "foreign")
+    (base / "foreign").mkdir()
+    call("sync", base / "foreign", success=False)
+    assert call("stat", "-c", "%a", base / "foreign") == b"775"
     assert call("readlink", repo / "link") == b"src/original"
     call("mkdir", "-p", repo / "target", repo / ".devenv")
     call("mkdir", repo / "shared")

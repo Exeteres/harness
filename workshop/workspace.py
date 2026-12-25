@@ -109,21 +109,31 @@ def synchronize(ssh, root, launch=None, reuse=False):
         return 1
 
 
+def rsync_command(ssh):
+    return ["rsync", "-s", "-e", shlex.join(ssh), "--rsync-path=umask 022 && rsync"]
+
+
+def install_helper(ssh, filename):
+    helper = Path(__file__).with_name(filename)
+    digest = hashlib.sha256(helper.read_bytes()).hexdigest()
+    remote = f".local/state/workshop-sync/{helper.stem}-{digest}.py"
+    # Pin all channels to the same verified master. A disconnect must not send
+    # half of a transaction to another worker or replay a launch.
+    rsync = rsync_command(ssh)
+    subprocess.run(
+        [*rsync, "--mkpath", "--checksum", str(helper), "workshop:" + remote],
+        check=True,
+    )
+    return remote
+
+
 def exchange(ssh, root, launch, reuse):
     specs, artifacts = prepare(root, reuse)
     files = None if reuse else sources(root)
-    helper = Path(__file__).with_name("receiver.py")
-    digest = hashlib.sha256(helper.read_bytes()).hexdigest()
-    remote = f".local/state/workshop-sync/receiver-{digest}.py"
-    # Pin all channels to the same verified master. A disconnect must not send
-    # half of a transaction to another worker or replay a launch.
-    rsync = ["rsync", "-s", "-e", shlex.join(ssh)]
-    subprocess.run(
-        [*rsync, "--mkpath", "--ignore-existing", str(helper), "workshop:" + remote],
-        check=True,
-    )
+    remote = install_helper(ssh, "receiver.py")
+    rsync = rsync_command(ssh)
     with subprocess.Popen(
-        [*ssh, "workshop", shlex.join(["python3", remote])],
+        [*ssh, "workshop", shlex.join(["python3", "-I", remote])],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
     ) as proc:
@@ -133,6 +143,13 @@ def exchange(ssh, root, launch, reuse):
                 "files": files,
                 "launch": launch,
                 "dependencies": specs,
+                "modes": {}
+                if reuse
+                else {
+                    name: (root / name).stat().st_mode & 0o755
+                    for name, kind in {"": "d", **files}.items()
+                    if kind == "d"
+                },
             }
             proc.stdin.write(
                 json.dumps(request, separators=(",", ":")).encode() + b"\n"
@@ -171,6 +188,7 @@ def exchange(ssh, root, launch, reuse):
                     [
                         *rsync,
                         "-dlptc",
+                        "--chmod=Fgo-w,Fu-s,Fg-s,Du+rwx,Dgo-w",
                         "--from0",
                         "--files-from=-",
                         "--no-recursive",

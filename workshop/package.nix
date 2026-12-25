@@ -12,6 +12,7 @@
     cp ${./workshop.py} "$out/workshop.py"
     cp ${./workspace.py} "$out/workspace.py"
     cp ${./receiver.py} "$out/receiver.py"
+    cp ${./wait.py} "$out/wait.py"
     cp ${./dependencies.py} "$out/dependencies.py"
   '';
   workshop = pkgs.writeShellApplication {

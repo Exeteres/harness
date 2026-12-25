@@ -62,6 +62,40 @@ The first command syncs before launch. Resync after changes or worker replacemen
 Put user-wide Git-style exclusions in `~/.config/workshop/ignore`. No project
 configuration or Git changes are needed. Reconnect with `workshop wait NAME`.
 
+## Workspace permissions
+
+Sync and named services use umask `0022`. Source permissions are capped at
+`0755`, including executable bits. Sync tightens writable directories only
+when it can verify that it created them. It leaves sticky `/tmp` and `/var/tmp`
+alone. If a legacy or shared parent is unsafe, ask its owner to check the
+reported path and remove group/other write permission on that directory only
+(`chmod go-w -- PATH`), or use a fresh checkout path. For a private OS Login
+home, the owner must allow `workshop` traversal (`setfacl -m u:workshop:--x
+PATH`). Sync does not recursively change caches or generated files.
+
+## Recover a named job
+
+Run `workshop wait NAME` even if submission disconnected. It never submits a
+command. Each call starts a new replay, so replace any partial transcript.
+It follows the same systemd invocation until completion and returns its exit
+code. A command exiting 255 is labelled `completed`; a broken SSH channel
+reports an unconfirmed result. A signal returns 128 plus its number. Launch
+failure (125), unknown name (66) and expired result (69) have distinct
+diagnostics. Unknown means no evidence on this worker, not proof the command
+never ran: submission may still be in flight or the VM may have been replaced.
+Retry `wait`, not `run`. Downloads are separate; use `rsync-down` after recovery.
+
+Replay is available for up to 24 hours after exit on the same worker, subject
+to unit and journal retention. Reboot, VM deletion, name reuse or journal
+rotation can shorten this. Each replay starts with at most 4,096 journal
+records (including service markers), then streams live records. Missing start
+markers or lost cursors produce a warning. Storage is bounded by the worker's
+shared journald limits; the replay cutoff does not delete journal entries.
+As with the original services, journald combines stdout and stderr into a
+line-oriented log on stdout. Empty lines, whitespace and binary data may be
+normalized, and individual records lost by journald cannot always be detected.
+Workshop diagnostics go to stderr. Use file downloads for byte-exact artifacts.
+
 ## Private GitHub dependencies
 
 From the checkout root, `workshop deps allow Owner/library SHA` approves one

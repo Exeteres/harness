@@ -48,5 +48,6 @@ in
     python ${../workshop}/test_dependencies.py
     python ${../workshop}/test_selection.py
     python ${../workshop}/test_config.py
+    python ${../workshop}/test_result.py
     touch "$out"
   ''

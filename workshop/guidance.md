@@ -54,9 +54,12 @@ large transfers and other potentially long operations with the native shell's
 port forwards. Rely on completion notifications; do not poll or sleep to wait.
 For disconnect-resistant work, run `workshop run UNIQUE-NAME program args...` in a background shell. It
 starts a transient user service and follows it. `workshop wait UNIQUE-NAME`
-reconnects without relaunching. Inspect with `workshop journalctl --user -u NAME`
-and stop with `workshop systemctl --user stop NAME`. A transport failure never
-authorizes replaying a command. Plain commands start in the worker home.
+is the standard recovery after any disconnect, including during submission.
+It replays retained output from the beginning, follows live output, and returns
+the command status. Check stderr for truncation, expiry or transport errors.
+Never resubmit on transport failure, even if the job is not found. Use direct
+journal or systemd inspection only to diagnose Workshop itself. Cancel with
+`workshop systemctl --user stop NAME`. Plain commands start in the worker home.
 
 Prefer one background call per attempt. Add `--download "$PWD/out/report.json" ./report.json`
 before the service name to collect a successful result, or use `workshop rsync-down`

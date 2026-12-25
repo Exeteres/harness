@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 from dependencies import configure
-from workspace import excluded, synchronize
+from workspace import excluded, install_helper, synchronize
 
 
 def load_config():
@@ -322,6 +322,31 @@ def run_options(args):
     return opts
 
 
+def wait(config, name):
+    ssh = connect(config)
+    helper = install_helper(ssh, "wait.py")
+    command = shlex.join(["python3", "-I", helper, name + ".service"])
+    status = None
+    with subprocess.Popen(
+        [*ssh, "workshop", command], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE
+    ) as proc:
+        for line in proc.stderr:
+            match = re.fullmatch(rb"WORKSHOP_STATUS=(\d+)\n", line)
+            if match:
+                status = int(match[1])
+            else:
+                sys.stderr.buffer.write(line)
+                sys.stderr.buffer.flush()
+    if proc.returncode or status is None:
+        error = "transport interrupted" if proc.returncode == 255 else "waiter failed"
+        print(
+            f"Workshop {error}; result unconfirmed. Use workshop wait {name}",
+            file=sys.stderr,
+        )
+        return 255 if proc.returncode == 255 else 125
+    return status
+
+
 def main(args):
     if args and args[0] in ("-h", "--help"):
         print(
@@ -371,6 +396,7 @@ def main(args):
             "[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}", args[1]
         ):
             sys.exit("Expected a unique service name")
+        name = args[1].removesuffix(".service")
         if action == "run":
             for source, destination in opts.upload:
                 rc = transfer(True, source, destination)
@@ -387,6 +413,13 @@ def main(args):
                 f"--property=CPUWeight={WEIGHTS[priority]}",
                 f"--property=IOWeight={WEIGHTS[priority]}",
                 "--property=OOMPolicy=kill",
+                "--property=UMask=0022",
+                "--property=StandardOutput=journal",
+                "--property=LogRateLimitIntervalSec=0",
+                "--property=SyslogLevelPrefix=no",
+                f"--property=SyslogIdentifier=workshop-{name}.service",
+                "--property=ExecStartPre=/usr/bin/echo WS-START $INVOCATION_ID",
+                "--property=ExecStopPost=/usr/bin/echo WS-END $INVOCATION_ID $SERVICE_RESULT $EXIT_CODE $EXIT_STATUS",
                 "--service-type=exec",
                 "--expand-environment=no",
                 *(
@@ -394,7 +427,7 @@ def main(args):
                     if opts.cwd
                     else []
                 ),
-                "--unit=" + args[1],
+                "--unit=" + name + ".service",
                 "--",
                 *args[2:],
             ]
@@ -403,7 +436,11 @@ def main(args):
                     connect(config), opts.root, launch, bool(opts.workspace)
                 )
             else:
-                rc = subprocess.call([*connect(config), "workshop", shlex.join(launch)])
+                ssh = connect(config)
+                helper = install_helper(ssh, "receiver.py")
+                rc = subprocess.call(
+                    [*ssh, "workshop", shlex.join(["python3", "-I", helper, *launch])]
+                )
             if rc or passive:
                 if rc == 255:
                     print(
@@ -411,8 +448,17 @@ def main(args):
                         file=sys.stderr,
                     )
                 return rc
-        args = ["workshop-wait", args[1]]
-        priority = None
+        rc = wait(config, name)
+        if action == "run" and rc == 0:
+            for source, destination in opts.download:
+                result = transfer(False, source, destination)
+                if result:
+                    print(
+                        "Service succeeded; retry only the transfer with workshop rsync-down",
+                        file=sys.stderr,
+                    )
+                    return result
+        return rc
     for attempt in range(4):
         if action == "forward":
             if len(args) != 2 or not re.fullmatch(r"\d+:[a-zA-Z0-9.-]+:\d+", args[1]):
@@ -431,6 +477,8 @@ def main(args):
                     sys.exit("Expected workshop host")
                 os.execvp("ssh", [*ssh, *args[1:]])
             command = args if len(args) <= 1 else [shlex.join(args)]
+            if command:
+                command = ["umask 022; " + command[0]]
             if interactive:
                 ssh = [*ssh, "-t"]
             if priority:
@@ -439,20 +487,16 @@ def main(args):
                     + (command[0] if command else "exec bash -l")
                 ]
             rc = subprocess.call([*ssh, "workshop", *command])
-        if action == "run" and rc == 0:
-            for source, destination in opts.download:
-                result = transfer(False, source, destination)
-                if result:
-                    print(
-                        "Service succeeded; retry only the transfer with workshop rsync-down",
-                        file=sys.stderr,
-                    )
-                    return result
-        if rc != 255 or action not in ("wait", "run", "forward"):
+        if rc != 255 or action != "forward":
             return rc
         time.sleep(2)
     return rc
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except subprocess.CalledProcessError:
+        sys.exit(
+            "Workshop transport: helper transfer failed; use workshop wait NAME for an existing job"
+        )

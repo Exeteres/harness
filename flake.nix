@@ -40,12 +40,18 @@
     };
     exrPlugin = pkgs.callPackage ./plugins/exetrouter {inherit exetrouter;};
   in {
-    homeManagerModules.default = import ./nix/module.nix {
-      inherit cli desktop exrPlugin;
-      openspec = openspec.packages.${system}.default;
+    homeManagerModules.default = {
+      imports = [
+        (import ./nix/module.nix {
+          inherit cli desktop exrPlugin;
+          openspec = openspec.packages.${system}.default;
+        })
+        ./workshop/module.nix
+      ];
     };
     packages.${system} = {
       opencode = cli;
+      workshop = import ./workshop/package.nix {inherit pkgs;};
       opencode-rune = desktop;
       exetrouter-opencode-plugin = exrPlugin;
       exetrouter-dashboard = dashboard;
@@ -53,10 +59,16 @@
       workboard-rune-plugin = workboard;
       default = desktop;
     };
-    checks.${system} = import ./checks {
-      inherit pkgs home-manager exetrouter;
-      module = self.homeManagerModules.default;
-    };
+    checks.${system} = let
+      args = {
+        inherit pkgs home-manager;
+        module = self.homeManagerModules.default;
+      };
+    in
+      (import ./checks (args // {inherit exetrouter;}))
+      // {
+        workshop = import ./checks/workshop.nix args;
+      };
     formatter.${system} = pkgs.alejandra;
     devShells.${system}.default = pkgs.mkShellNoCC {
       packages = [pkgs.alejandra pkgs.nil cli];

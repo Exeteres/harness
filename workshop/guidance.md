@@ -85,4 +85,9 @@ Keep small reusable assets in /workshop/persistent and setup scripts in
 preflight and verified downloads. Use metadata-authenticated `yc storage s3` for
 manual DATA operations. Preserve the default AWS profile for cache and mount tools.
 Use verified mirror/<artifact>/<version> keys; never overwrite mismatches.
-Passwordless sudo is for installing tools; keep work inside the workload cgroups.
+Use passwordless `sudo` inside workloads when the task requires elevated
+permissions, including installing tools or accessing protected system
+resources. Keep the workload and its subprocesses inside the Workshop
+workload cgroups. Prefer Workshop's native workflow; if it cannot perform a
+required operation, use the smallest necessary `sudo` command in the workload
+rather than stopping solely because elevation is needed.

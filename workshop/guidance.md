@@ -32,14 +32,16 @@ Never forward SSH agents, tokens or local Git configuration. The worker receives
 only source snapshots, readable by other workloads sharing the Workshop user.
 
 Use unique service names and checkout paths across the shared worker. Prefix
-service names with your login. Maximize useful throughput. Use as much available
-CPU and memory as the build can use productively. Parallelize independent builds
-and tests in separate Workshop invocations and use tool-native parallelism (e.g.
-`make -j$(nproc)` on the worker). Do not reserve cores for other builds; Linux
-shares idle capacity automatically. Avoid multiplying parallelism across nested
-tools. Reduce concurrency if memory pressure or I/O contention slows progress.
-Workloads share the worker's memory budget. Check `free -h`,
-`systemd-cgtop -b -n1` and `/proc/pressure/{cpu,memory,io}` when tuning.
+service names with your login. Start ready work immediately. Trust Workshop's
+default scheduling to share CPU and I/O fairly. Skip advance checks of worker
+capacity, resource usage and other jobs. Do not wait for an idle worker or
+reserve cores for others.
+
+Maximize useful throughput. Run independent builds and tests in parallel in
+separate Workshop invocations. Use tool-native parallelism (e.g. `make -j$(nproc)`
+on the worker), avoiding multiplied concurrency across nested tools. Investigate
+resource usage and tune concurrency only after a concrete problem such as an
+out-of-memory failure, a stalled build or a measured slowdown.
 
 Use normal priority for builds. Use `workshop -i bash` for interactive work,
 `workshop --priority=low 'command'` or `workshop run --priority=low NAME program ...`

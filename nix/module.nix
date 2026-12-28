@@ -22,16 +22,24 @@
     home.packages = [openspec];
     xdg.configFile."opencode/skills" = {
       recursive = true;
-      source = pkgs.runCommand "openspec-skills" {nativeBuildInputs = [openspec];} ''
-        export HOME="$TMPDIR/home" OPENSPEC_TELEMETRY=0 CI=1
-        mkdir -p "$HOME" project
-        timeout 30 openspec init project --tools opencode --scope project --profile core --no-animation >init.log 2>&1 || {
-          tail -c 2000 init.log >&2
-          exit 1
-        }
-        mkdir -p "$out"
-        cp -r project/.agents/skills/openspec* "$out/"
-      '';
+      source =
+        pkgs.runCommand "openspec-skills" {
+          nativeBuildInputs = [openspec];
+          profile = builtins.toJSON {
+            profile = "custom";
+            workflows = ["propose" "explore" "new" "continue" "apply" "update" "ff" "sync" "archive" "bulk-archive" "verify" "onboard"];
+          };
+        } ''
+          export HOME="$TMPDIR/home" OPENSPEC_TELEMETRY=0 CI=1
+          mkdir -p "$HOME/.config/openspec" project
+          echo "$profile" > "$HOME/.config/openspec/config.json"
+          timeout 30 openspec init project --tools opencode --scope project --profile custom --no-animation >init.log 2>&1 || {
+            tail -c 2000 init.log >&2
+            exit 1
+          }
+          mkdir -p "$out"
+          cp -r project/.agents/skills/openspec* "$out/"
+        '';
     };
     assertions = [
       {

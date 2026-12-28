@@ -119,7 +119,8 @@ in {
       "$profile/bin/opencode" --version
       "$profile/bin/openspec" --version
       test -s "$config/skills/openspec/SKILL.md"
-      for skill in propose explore apply-change update-change sync-specs archive-change; do
+      for skill in propose explore new-change continue-change apply-change update-change ff-change \
+        sync-specs archive-change bulk-archive-change verify-change onboard; do
         test -s "$config/skills/openspec-$skill/SKILL.md"
       done
       cmp ${../assets/_AGENTS.md} "$config/AGENTS.md"

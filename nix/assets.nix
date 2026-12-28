@@ -15,6 +15,6 @@ in {
     xdg.configFile =
       {"opencode/AGENTS.md".source = ../assets/_AGENTS.md;}
       // files "skills" (source: baseNameOf source != ".gitkeep")
-      // files "commands" markdown;
+      // files "agents" markdown;
   };
 }

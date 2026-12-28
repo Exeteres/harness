@@ -30,6 +30,60 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    programs.harness.settings.agents.explore.model = lib.mkDefault "exetrouter/gpt-6-luna";
+    programs.harness.settings.agents.general.model = lib.mkDefault "exetrouter/gpt-6.2-sol";
+    programs.harness.settings.agents.complex = {
+      description = "Handles complex implementation and review tasks when general needs stronger reasoning.";
+      mode = "subagent";
+      model = "exetrouter/gpt-6.3-astra";
+      permissions = [
+        {
+          action = "*";
+          resource = "*";
+          effect = "allow";
+        }
+        {
+          action = "read";
+          resource = "*.env";
+          effect = "ask";
+        }
+        {
+          action = "read";
+          resource = "*.env.*";
+          effect = "ask";
+        }
+        {
+          action = "read";
+          resource = "*.env.example";
+          effect = "allow";
+        }
+        {
+          action = "question";
+          resource = "*";
+          effect = "deny";
+        }
+        {
+          action = "subagent";
+          resource = "*";
+          effect = "deny";
+        }
+        {
+          action = "rune_*";
+          resource = "*";
+          effect = "deny";
+        }
+        {
+          action = "browser";
+          resource = "*";
+          effect = "deny";
+        }
+        {
+          action = "skill";
+          resource = "browser";
+          effect = "deny";
+        }
+      ];
+    };
     programs.opencode = {
       enable = true;
       package =

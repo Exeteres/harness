@@ -5,9 +5,15 @@
   ...
 }: let
   cfg = config.programs.harness.workshop;
+  guidance = pkgs.writeTextDir "workshop/guidance.md" (builtins.readFile ./guidance.md);
 in {
   options.programs.harness.workshop = {
     enable = lib.mkEnableOption "the Workshop client and agent instructions";
+    requestBucket = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "[a-z0-9-]+");
+      default = null;
+      description = "Private IAM-only Workshop request bucket.";
+    };
     configFile = lib.mkOption {
       type = lib.types.nullOr (lib.types.strMatching "/.+");
       default = null;
@@ -24,9 +30,9 @@ in {
     home.packages = [
       (import ./package.nix {
         inherit pkgs;
-        inherit (cfg) configFile ycPackage;
+        inherit (cfg) configFile ycPackage requestBucket;
       })
     ];
-    programs.harness.settings.instructions = [(toString ./guidance.md)];
+    programs.harness.settings.instructions = ["${guidance}/workshop/guidance.md"];
   };
 }

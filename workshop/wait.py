@@ -8,14 +8,44 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 JOURNAL = ["sudo", "-n", "journalctl", "--quiet", "--no-pager"]
 HISTORY = 4096
 LIFETIME = 24 * 3600
+MAINTENANCE = Path("/run/workshop-maintenance")
+
+
+def resolve(name):
+    # --all includes queued units, which are still inactive. Once collected,
+    # the logical journal tag is sufficient for replay.
+    service = name.removesuffix(".service") + ".service"
+    matches = subprocess.check_output(
+        [
+            "systemctl",
+            "--user",
+            "show",
+            "--all",
+            "-p",
+            "Id",
+            "--value",
+            "--",
+            "zzws:*:" + service,
+        ],
+        text=True,
+        timeout=15,
+    ).split()
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous service name: {name}")
+    return matches[0] if matches else name
+
+
+def tag(unit):
+    return "workshop-" + unit.rsplit(":", 1)[-1]
 
 
 def unit_state(unit):
-    fields = "InvocationID,SubState,Result,ExecMainCode,ExecMainStatus,ExecMainExitTimestampMonotonic,ActiveEnterTimestampMonotonic,SyslogIdentifier"
+    fields = "Job,InvocationID,SubState,Result,ExecMainCode,ExecMainStatus,ExecMainExitTimestampMonotonic,ActiveEnterTimestampMonotonic,SyslogIdentifier,Slice"
     data = subprocess.check_output(
         ["systemctl", "--user", "show", unit, "--property=" + fields], text=True
     )
@@ -48,12 +78,12 @@ def released(unit):
         [
             *JOURNAL,
             "-t",
-            "workshop-" + unit,
+            tag(unit),
             "-n",
             "1",
             "-o",
             "json",
-            "--output-fields=MESSAGE,_SYSTEMD_INVOCATION_ID,_COMM",
+            "--output-fields=MESSAGE,_SYSTEMD_INVOCATION_ID,_SYSTEMD_USER_UNIT,_COMM",
             "--grep=^WS-(START|END|REJECT)( |$)",
         ],
         capture_output=True,
@@ -70,12 +100,30 @@ def released(unit):
     if fields[0] == "WS-REJECT":
         return "", (125, "launch failed")
     if (
-        len(fields) == 5
+        len(fields) in (3, 5)
         and fields[0] == "WS-END"
-        and entry.get("_COMM") == "echo"
+        and entry.get("_COMM") in ("echo", "(echo)")
         and fields[1] == entry.get("_SYSTEMD_INVOCATION_ID")
         and re.fullmatch("[a-f0-9]{32}", fields[1])
     ):
+        if len(fields) == 3:
+            # Only systemd's skipped ExecCondition proves the payload never
+            # started. The submitting client must also match its random nonce.
+            match = re.fullmatch(
+                r"zzws:-?(\d{20})-(\d+)-([a-f0-9]{32}):"
+                + re.escape(unit.rsplit(":", 1)[-1]),
+                entry.get("_SYSTEMD_USER_UNIT", ""),
+            )
+            if fields[2] == "exec-condition" and match and MAINTENANCE.exists():
+                generation = Path("/etc/workshop-generation").read_text().strip()
+                order, stamp, nonce = match.groups()
+                print(
+                    f"WORKSHOP_POSTPONED={nonce}/{generation}/{order}/{stamp}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return "", (75, "planned reboot; command did not start")
+            return "", (125, "command did not start")
         if fields[3] in ("killed", "dumped"):
             sig = getattr(signal, "SIG" + fields[4], 0)
             return fields[1], (128 + sig, "interrupted by signal " + fields[4])
@@ -94,9 +142,11 @@ def stream(unit, invocation, state):
     ]
     cursor = None
     start = False
-    tagged = (
-        state.get("SyslogIdentifier") == "workshop-" + unit or not state["InvocationID"]
-    )
+    tagged = state.get("SyslogIdentifier") == tag(unit) or not state["InvocationID"]
+    if tagged:
+        # Replay merged stdout/stderr, not incidental syslog records such
+        # as sudo audit events from CPU reservation setup and cleanup.
+        query.append("_TRANSPORT=stdout")
 
     def emit(line):
         nonlocal cursor, start
@@ -108,7 +158,7 @@ def stream(unit, invocation, state):
         if value is None:
             print("Workshop: journal entry unavailable", file=sys.stderr)
             return
-        if tagged and entry.get("_COMM") == "echo":
+        if tagged and entry.get("_COMM") in ("echo", "(echo)"):
             if value == "WS-START " + invocation:
                 start = True
                 return
@@ -180,10 +230,53 @@ def stream(unit, invocation, state):
 
 def wait(unit):
     state = unit_state(unit)
+    # A queued start job exists before systemd assigns an invocation ID.
+    # The unit may have already finished and unloaded by the next snapshot.
+    queued = False
+    notified = False
+    benchmark = state.get("Slice") == "app-benchmark.slice"
+    while state.get("Job") and (
+        state["SubState"] == "dead" or (benchmark and state["SubState"] == "start-pre")
+    ):
+        if not queued:
+            resource = "reserved CPUs" if benchmark else "a build slot"
+            print(
+                f"Workshop: {unit.rsplit(':', 1)[-1]}: queued, waiting for {resource}",
+                file=sys.stderr,
+                flush=True,
+            )
+            queued = True
+        if not notified and MAINTENANCE.exists():
+            if benchmark:
+                print(
+                    "Workshop: planned reboot cancels waiting benchmark requests; retry after restart",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print(
+                    f"Workshop: planned reboot to {MAINTENANCE.read_text().strip()}; waiting for admission decision",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            notified = True
+        time.sleep(0.5)
+        state = unit_state(unit)
+    while state.get("SubState") == "condition" or (
+        state.get("Result") == "exec-condition" and not finished(state)
+    ):
+        time.sleep(0.1)
+        state = unit_state(unit)
     invocation = state["InvocationID"]
+    if state.get("Result") == "exec-condition":
+        return released(unit)[1]
     if not invocation:
+        if state["SubState"] == "failed":
+            return 125, f"launch failed: {state['Result']}"
         invocation, outcome = released(unit)
         if not invocation:
+            if queued and outcome[0] == 66:
+                return 125, "queued start cancelled or result unavailable"
             return outcome
     elif finished(state):
         exited = int(state["ExecMainExitTimestampMonotonic"]) / 1e6
@@ -208,7 +301,10 @@ def wait(unit):
 
 if __name__ == "__main__":
     try:
-        rc, detail = wait(sys.argv[1])
+        if sys.argv[1] == "--stop":
+            units = [resolve(name) for name in sys.argv[2:]]
+            os.execvp("systemctl", ["systemctl", "--user", "stop", "--", *units])
+        rc, detail = wait(resolve(sys.argv[1]))
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         sys.exit(f"Workshop: output or result unavailable: {error}")
     if rc or detail != "completed":

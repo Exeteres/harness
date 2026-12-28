@@ -11,10 +11,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
 STATE = Path.home() / ".local/state/workshop-sync"
+BUILD_SLICE = "workshop-active-build.slice"
+MAINTENANCE = Path("/run/workshop-maintenance")
 
 
 def owned_directory(path, created, mode=None, stack=None):
@@ -192,7 +195,125 @@ def validate(root, old, files):
     return shared
 
 
-def apply(root, state, files, pins, modes, stack):
+def owned_checkout(root, state):
+    marker = root / ".git"
+    return kind(marker) == "f" and marker.read_bytes() == os.fsencode(
+        f"gitdir: {state}/repository\n"
+    )
+
+
+def pack_hash(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def prepare_checkout(root, state, metadata, stack):
+    previous = state / "repository"
+    if kind(root / ".git") and not owned_checkout(root, state):
+        raise ValueError("Refusing to overwrite an unmanaged .git")
+    tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=state)))
+    draft = tmp / ".git"
+    env = {
+        "PATH": os.environ["PATH"],
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    def git(*args, **kwargs):
+        return subprocess.check_output(["git", *args], cwd=tmp, env=env, **kwargs)
+
+    git("init", "-q", "--template=", "--object-format=" + metadata["format"])
+    packs = draft / "objects/pack"
+    wanted = set(metadata["objects"])
+    retained = {}
+    record = previous / "workshop-cache.json"
+    if owned_checkout(root, state) and record.is_file():
+        # Carry forward only whole managed packs still entirely authorized.
+        # Never inherit worker config, hooks, loose objects or extra refs.
+        for name, cached in json.loads(record.read_text()).items():
+            ids = cached["objects"]
+            if (
+                not re.fullmatch(r"pack-[0-9a-f]{40,64}", name)
+                or not set(ids) <= wanted
+            ):
+                continue
+            old = previous / "objects/pack"
+            parts = [name + suffix for suffix in (".idx", ".pack")]
+            if all(
+                kind(old / part) == "f" and pack_hash(old / part) == cached[part]
+                for part in parts
+            ):
+                for part in parts:
+                    os.link(old / part, packs / part)
+                retained[name] = cached
+                wanted.difference_update(ids)
+    missing = sorted(wanted)
+    print(json.dumps(missing), flush=True)
+
+    def receive():
+        if missing:
+            with tempfile.TemporaryFile(dir=tmp) as pack:
+                shutil.copyfileobj(sys.stdin.buffer, pack)
+                pack.seek(0)
+                digest = git("index-pack", "--stdin", stdin=pack).split()[-1].decode()
+            name = "pack-" + digest
+            with (packs / (name + ".idx")).open("rb") as index:
+                ids = {
+                    line.split()[1].decode()
+                    for line in git("show-index", stdin=index).splitlines()
+                }
+            if ids != wanted:
+                raise ValueError("Git pack inventory mismatch")
+            retained[name] = {
+                "objects": missing,
+                name + ".idx": pack_hash(packs / (name + ".idx")),
+                name + ".pack": pack_hash(packs / (name + ".pack")),
+            }
+        save(draft / "workshop-cache.json", retained)
+        if metadata["shallow"]:
+            (draft / "shallow").write_text(
+                "".join(oid + "\n" for oid in metadata["shallow"])
+            )
+        if metadata["head"]:
+            (draft / "HEAD").write_text(metadata["head"] + "\n")
+            git("rev-parse", "--verify", "HEAD^{tree}")
+        index = b"".join(
+            os.fsencode(f"{mode} {oid} {stage}\t{path}\0")
+            for mode, oid, stage, path in metadata["entries"]
+        )
+        git("update-index", "-z", "--index-info", input=index)
+        if metadata["excluded"]:
+            git(
+                "update-index",
+                "--skip-worktree",
+                "-z",
+                "--stdin",
+                input=b"".join(
+                    os.fsencode(path) + b"\0" for path in metadata["excluded"]
+                ),
+            )
+        return draft
+
+    return receive
+
+
+def install_checkout(root, state, draft):
+    marker = root / ".git"
+    repository = state / "repository"
+    if draft is None:
+        if owned_checkout(root, state):
+            marker.unlink()
+            shutil.rmtree(repository, ignore_errors=True)
+        return
+    if kind(repository):
+        repository.rename(draft.parent / "old")
+    draft.rename(repository)
+    if not owned_checkout(root, state):
+        with marker.open("xb") as stream:
+            stream.write(os.fsencode(f"gitdir: {repository}\n"))
+
+
+def apply(root, state, files, modes, stack, metadata):
     manifest = state / "manifest.json"
     pending = state / "pending.json"
     old = json.loads(manifest.read_text()) if manifest.exists() else {}
@@ -215,8 +336,10 @@ def apply(root, state, files, pins, modes, stack):
     with tempfile.TemporaryDirectory(prefix="incoming-", dir=state) as temp:
         stage = Path(temp)
         print(stage, flush=True)
+        receive = prepare_checkout(root, state, metadata, stack) if metadata else None
         if sys.stdin.buffer.readline() != b"commit\n":
             raise ValueError("Transfer interrupted before commit")
+        draft = receive() if receive else None
         shared = validate(root, old, files)
         for name in sorted(old.keys() | files.keys()):
             if (old.get(name) in ("d", "shared") or files.get(name) == "d") and kind(
@@ -251,8 +374,8 @@ def apply(root, state, files, pins, modes, stack):
                 changed += 1
             elif kind(dest) != files[name]:
                 raise ValueError(f"Missing synchronized file: {name}")
+        install_checkout(root, state, draft)
         save(manifest, files)
-        save(state / "pins.json", pins)
         pending.unlink()
         print(
             f"Workshop synced {root}: {changed} updated, {removed} removed",
@@ -260,141 +383,157 @@ def apply(root, state, files, pins, modes, stack):
         )
 
 
-def install(repo, rev, digest, mirror, state):
-    pack = state / (digest + ".pack")
-    with (mirror.parent / (rev + ".lock")).open("a") as lock:
+def active(unit):
+    # Pending systemd start jobs also own their workspace while queued.
+    output = subprocess.check_output(
+        ["systemctl", "--user", "show", "--property=SubState,Job", "--", unit],
+        text=True,
+        timeout=15,
+    )
+    fields = dict(line.split("=", 1) for line in output.splitlines())
+    return bool(fields["Job"]) or fields["SubState"] not in {"exited", "failed", "dead"}
+
+
+def readers(state, wait):
+    record = state / "readers.json"
+    units = json.loads(record.read_text()) if record.exists() else []
+    while True:
+        units = [unit for unit in units if active(unit)]
+        save(record, units)
+        if not wait or not units:
+            return units
+        print("Workshop sync waiting for " + ", ".join(units), file=sys.stderr)
+        while active(units[0]):
+            time.sleep(1)
+
+
+def queue(setting):
+    ctl = ["systemctl", "--user"]
+    root = Path(os.environ["XDG_RUNTIME_DIR"])
+    override = root / "systemd/user" / (BUILD_SLICE + ".d") / "90-workshop-slots.conf"
+    with (root / "workshop-submit.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if mirror.exists():
-            return
-        with (
-            tempfile.TemporaryDirectory(dir=mirror.parent) as tmp,
-            pack.open("rb") as data,
-        ):
-            if hashlib.file_digest(data, "sha256").hexdigest() != digest:
-                raise ValueError(f"Corrupt dependency transfer: {repo}@{rev}")
-            data.seek(0)
-            env = {
-                "PATH": os.environ["PATH"],
-                "GIT_CONFIG_GLOBAL": "/dev/null",
-                "GIT_CONFIG_NOSYSTEM": "1",
-            }
+        if setting != "show":
+            if MAINTENANCE.exists():
+                raise ValueError("Reboot pending")
+            if setting == "reset":
+                override.unlink(missing_ok=True)
+            else:
+                if not 1 <= int(setting) <= 128:
+                    raise ValueError("Invalid slot count")
+                override.parent.mkdir(parents=True, exist_ok=True)
+                temp = override.with_suffix(".tmp")
+                temp.write_text(f"[Slice]\nConcurrencySoftMax={int(setting)}\n")
+                temp.replace(override)
+            subprocess.run([*ctl, "daemon-reload"], check=True, timeout=30)
+        output = subprocess.check_output(
+            [*ctl, "show", BUILD_SLICE, "-p", "ConcurrencySoftMax,NCurrentlyActive"],
+            text=True,
+        )
+        fields = dict(line.split("=", 1) for line in output.splitlines())
+        slots = fields["ConcurrencySoftMax"]
+        if setting not in ("reset", "show") and slots != setting:
+            raise ValueError(f"Requested {setting} slots but systemd reports {slots}")
+        services = subprocess.check_output(
+            [*ctl, "show", "--all", "-p", "Slice,Job,SubState", "*.service"], text=True
+        )
+        pending = sum(
+            f"Slice={BUILD_SLICE}\n" in block + "\n"
+            and "SubState=dead" in block
+            and re.search(r"Job=\d", block) is not None
+            for block in services.split("\n\n")
+        )
+        print(
+            f"Build queue: {fields['NCurrentlyActive']}/{slots} running, {pending} waiting"
+        )
 
-            def git(*args, **kwargs):
-                subprocess.run(
-                    ["git", *args],
-                    cwd=tmp,
-                    env=env,
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    **kwargs,
-                )
 
-            git("init", "--bare", "--template=", "-q")
-            (Path(tmp) / "shallow").write_text(rev + "\n")
-            git("index-pack", "--stdin", stdin=data)
-            git("update-ref", "HEAD", rev)
-            git("fsck", "--strict", "--no-dangling", rev)
-            Path(tmp).rename(mirror)
-        print(f"Workshop installed {repo}@{rev}", file=sys.stderr)
-
-
-def dependencies(specs, reuse, state):
-    if not specs:
-        return []
-    mirrors = []
-    missing = []
-    for repo, rev, digest in specs:
-        if not re.fullmatch("[a-f0-9]{40}", rev) or not re.fullmatch(
-            r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo
-        ):
-            raise ValueError("Invalid dependency")
-        mirror = STATE / "git" / hashlib.sha256(repo.encode()).hexdigest() / rev
-        mirror.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        if not mirror.exists():
-            if reuse:
-                raise ValueError("Missing dependency; use --sync first")
-            if not re.fullmatch("[a-f0-9]{64}", digest):
-                raise ValueError("Invalid dependency digest")
-            missing.append(digest)
-        mirrors.append((repo, rev, digest, mirror))
-    if not reuse:
-        print(json.dumps(missing), flush=True)
-        if sys.stdin.buffer.readline() != b"packs\n":
-            raise ValueError("Dependency transfer interrupted")
-    env = ["CARGO_NET_GIT_FETCH_WITH_CLI=true", "GIT_TERMINAL_PROMPT=0"]
-    count = 0
-    paths = {}
-    for repo, rev, digest, mirror in mirrors:
-        if not mirror.exists():
-            install(repo, rev, digest, mirror, state)
-        else:
-            subprocess.run(
-                ["git", "--git-dir", mirror, "fsck", "--strict", "--no-dangling", rev],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+def launch(command, workspace=None, units=()):
+    ticket = (
+        command.pop(0).split("=", 1)[1]
+        if command[0].startswith("--workshop-ticket=")
+        else None
+    )
+    options = command[: command.index("--")]
+    index = next(i for i, arg in enumerate(options) if arg.startswith("--unit="))
+    name = options[index][7:]
+    # Serialize registration only. systemd-run --no-block returns once the
+    # manager owns the job, not when a build slot becomes available.
+    with (Path(os.environ["XDG_RUNTIME_DIR"]) / "workshop-submit.lock").open(
+        "a"
+    ) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        loaded = subprocess.check_output(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                "--all",
+                "-p",
+                "LoadState",
+                "--value",
+                "--",
+                name,
+                "zzws:*:" + name,
+            ],
+            text=True,
+            timeout=15,
+        )
+        if "loaded" in loaded.splitlines():
+            raise ValueError(f"Service already exists: {name}")
+        unit = name
+        if "--slice=" + BUILD_SLICE in options:
+            # systemd breaks equal-weight/nice ties with strcmp(unit id).
+            # Colons cannot appear in logical Workshop names. Keep the
+            # journal identifier logical so unloaded jobs need no index.
+            stamp = (workspace / "manifest.json").stat().st_mtime_ns if workspace else 0
+            nonce = ticket or os.urandom(16).hex()
+            sequence = f"{time.monotonic_ns():020d}"
+            if "/" in nonce:
+                nonce, generation, order, original = nonce.split("/")
+                if (
+                    Path("/etc/workshop-generation").read_text().strip() != generation
+                    or str(stamp) != original
+                ):
+                    raise ValueError(
+                        "Worker or workspace changed during restart; resubmit explicitly"
+                    )
+                sequence = "-" + order
+            unit = f"zzws:{sequence}-{stamp}-{nonce}:{name}"
+            command[index] = "--unit=" + unit
+            command.insert(
+                index,
+                f"--property=ExecCondition={shutil.which('test')} ! -e {MAINTENANCE}",
             )
-        paths[repo] = str(mirror)
-        if (
-            subprocess.check_output(
-                ["git", "--git-dir", mirror, "rev-parse", "--verify", "HEAD^{commit}"],
-                stderr=subprocess.DEVNULL,
-            ).strip()
-            != rev.encode()
-        ):
-            raise ValueError(f"Wrong cached revision for {repo}")
-        for prefix in (
-            "https://github.com/",
-            "git@github.com:",
-            "ssh://git@github.com/",
-        ):
-            for suffix in (".git", ""):
-                env.extend(
-                    [
-                        f"GIT_CONFIG_KEY_{count}=url.{mirror.as_uri()}.insteadOf",
-                        f"GIT_CONFIG_VALUE_{count}={prefix}{repo}{suffix}",
-                    ]
-                )
-                count += 1
-    for digest in set(missing):
-        (state / (digest + ".pack")).unlink(missing_ok=True)
-    env.append("WORKSHOP_GIT_MIRRORS=" + json.dumps(paths, separators=(",", ":")))
-    env.append(f"GIT_CONFIG_COUNT={count}")
-    return ["--setenv=" + entry for entry in env]
-
-
-def launch(command):
-    rc = subprocess.call(command, stdin=subprocess.DEVNULL, stdout=sys.stderr)
+        if workspace is not None:
+            # Register before launch even if the submitting SSH channel dies.
+            save(workspace / "readers.json", [*units, unit])
+        rc = subprocess.call(command, stdin=subprocess.DEVNULL, stdout=sys.stderr)
     if rc:
         # systemd-run can reject the executable before a unit even exists.
-        unit = next(
-            arg.removeprefix("--unit=") for arg in command if arg.startswith("--unit=")
-        )
-        subprocess.run(["logger", "-t", "workshop-" + unit, "WS-REJECT"], check=False)
-        print(f"Workshop: launch failed for {unit}", file=sys.stderr)
+        subprocess.run(["logger", "-t", "workshop-" + name, "WS-REJECT"], check=False)
+        print(f"Workshop: launch failed for {name}", file=sys.stderr)
     return rc
 
 
 def main():
     os.umask(0o022)
+    if sys.argv[1:2] == ["--queue"]:
+        return queue(sys.argv[2])
     if sys.argv[1:]:
+        if MAINTENANCE.exists():
+            return 75
         return launch(sys.argv[1:])
     request = json.loads(sys.stdin.buffer.readline())
+    if MAINTENANCE.exists():
+        return 75
     root = Path(request["root"])
     state = STATE / hashlib.sha256(os.fsencode(root)).hexdigest()
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
     with (state / "lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError(f"Sync already running for {root}") from None
-        specs = request["dependencies"]
-        pins = {repo: rev for repo, rev, _ in specs}
-        record = state / "pins.json"
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        units = readers(state, wait=request["files"] is not None)
         if request["files"] is None:
-            if pins != (json.loads(record.read_text()) if record.exists() else {}):
-                raise ValueError("Dependency declarations changed; use --sync first")
             if (
                 not (state / "manifest.json").exists()
                 or (state / "pending.json").exists()
@@ -402,16 +541,20 @@ def main():
             ):
                 raise ValueError(f"Workspace unavailable; sync {root} first")
             directory(root, create=False)
-            options = dependencies(specs, True, state)
+            if request.get("require_git") and (
+                not owned_checkout(root, state)
+                or not (state / "repository/HEAD").is_file()
+            ):
+                raise ValueError(
+                    "Workspace lacks managed Git metadata; run --sync first"
+                )
         else:
             modes = request.get("modes", {})
             with ExitStack() as stack:
                 directory(root, True, modes.get("", 0o755), stack)
-                options = dependencies(specs, False, state)
-                apply(root, state, request["files"], pins, modes, stack)
+                apply(root, state, request["files"], modes, stack, request.get("git"))
         if request["launch"]:
-            request["launch"][2:2] = options
-            return launch(request["launch"])
+            return launch(request["launch"], state, units)
     return 0
 
 

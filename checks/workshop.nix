@@ -45,9 +45,10 @@ in
     grep -F "$HOME/.config/workshop/config.json" error
     if ${bob.home.path}/bin/workshop true 2>error; then exit 1; fi
     grep -F '/run/team/bob config.json' error
-    python ${../workshop}/test_dependencies.py
+    python ${../workshop}/test_checkout.py
     python ${../workshop}/test_selection.py
     python ${../workshop}/test_config.py
     python ${../workshop}/test_result.py
+    python ${../workshop}/test_reservations.py
     touch "$out"
   ''

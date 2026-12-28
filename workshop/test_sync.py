@@ -83,10 +83,17 @@ def check(base):
         (repo, b"local"),
     ):
         assert call("cat", directory / "src/original") == expected
-        call("test", "!", "-e", directory / ".git")
+        if directory == plain:
+            call("test", "!", "-e", directory / ".git")
+        else:
+            assert (
+                call("git", "-C", directory, "rev-parse", "HEAD")
+                == subprocess.check_output([*git, "rev-parse", "HEAD"]).strip()
+            )
     paths = call("find", repo, "-printf", "%P\\0").split(b"\0")
     assert set(paths) == {
         b"",
+        b".git",
         b".hidden",
         b".gitignore",
         b"extra-ok",
@@ -157,7 +164,6 @@ def check(base):
                     "root": str(repo),
                     "files": {"partial": "f"},
                     "launch": None,
-                    "dependencies": [],
                 }
             ).encode()
             + b"\n"
@@ -166,20 +172,54 @@ def check(base):
         stage = held.stdout.readline().decode().strip()
         assert stage
         call("rsync-up", repo / "src/original", stage + "/partial")
-        call(
-            "run",
-            "--sync",
-            repo,
-            job + "-blocked",
-            "touch",
-            "should-not-run",
-            success=False,
-        )
-        call("sync", plain)
-        held.stdin.close()
-        assert held.wait(timeout=20) != 0
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            queued = [
+                pool.submit(
+                    call,
+                    "run",
+                    "--workspace",
+                    repo,
+                    f"{job}-queued{i}",
+                    "cat",
+                    "src/original",
+                )
+                for i in range(3)
+            ]
+            try:
+                call("sync", plain)
+                assert not any(task.done() for task in queued)
+            finally:
+                held.stdin.close()
+            assert held.wait(timeout=20) != 0
+            assert [task.result() for task in queued] == [b"other"] * 3
     assert call("cat", repo / "link") == b"other"
-    call("sync", repo)
+    # A running command keeps its source even if the submitting waiter dies.
+    call("mkfifo", repo / "release")
+    with subprocess.Popen(
+        [
+            CLI,
+            "run",
+            "--workspace",
+            repo,
+            job + "-reader",
+            "bash",
+            "-ec",
+            "echo started; read -r line < release; cat src/original",
+        ],
+        stdout=subprocess.PIPE,
+    ) as reader:
+        assert reader.stdout.readline().strip() == b"started"
+        reader.terminate()
+        reader.wait(timeout=10)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        sync = pool.submit(call, "sync", repo)
+        try:
+            call("sync", linked)
+            assert not sync.done()
+        finally:
+            call("bash", "-c", 'echo release > "$1"', "bash", repo / "release")
+        sync.result()
+    assert call("wait", job + "-reader").splitlines()[-1] == b"other"
     assert call("cat", repo / "link") == b"later"
     call("test", "-d", repo / "shared")
     call("test", "!", "-e", repo / "shared/source")
@@ -196,7 +236,6 @@ def check(base):
         success=False,
     )
     call("test", "!", "-e", repo / "should-not-run")
-    call("systemctl", "--user", "stop", job, job + "-reuse")
     print("Workshop workspace checks passed")
 
 

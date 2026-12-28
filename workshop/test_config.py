@@ -3,17 +3,45 @@
 import json
 import os
 import tempfile
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from workshop import connect, load_config, yc
+from workshop import (
+    connect,
+    load_config,
+    maintenance,
+    recovery_generation,
+    show_jobs,
+    yc,
+)
 
 
 def check(base):
+    report = StringIO()
+    with redirect_stdout(report):
+        show_jobs(
+            {
+                "running": 0,
+                "queued": 0,
+                "passive": 1,
+                "details": {
+                    "builds": [],
+                    "benchmarks": ["speed"],
+                    "waiting": [],
+                    "leases": {"cpu": "idle"},
+                },
+            },
+            True,
+        )
+    assert "Benchmark: speed (blocking reboot)" in report.getvalue()
+    assert "CPU reservation: cpu (idle)" in report.getvalue()
+    assert "passive" not in report.getvalue()
     channels = []
     for login, profile in [("alice", None), ("bob", "team")]:
         path = base / login
-        data = {"functionId": "example", "organizationId": "example", "login": login}
+        data = {"requestBucket": "example", "organizationId": "example", "login": login}
         if profile:
             data["ycProfile"] = profile
         path.write_text(json.dumps(data))
@@ -30,6 +58,37 @@ def check(base):
             assert channel[channel.index("-l") + 1] == login
             channels.append(channel[channel.index("-S") + 1])
     assert channels[0] != channels[1]
+
+    with (
+        patch.dict(os.environ, XDG_RUNTIME_DIR=str(base)),
+        patch("workshop.time.monotonic_ns", side_effect=[10, 20, 15, 21, 22, 23]),
+        patch(
+            "workshop.ensure",
+            side_effect=[{"generation": "a" * 32}, {"generation": "b" * 32}],
+        ) as ensure,
+    ):
+        assert recovery_generation(config) == "a" * 32
+        # A concurrent waiter started before the first confirmation.
+        assert recovery_generation(config) == "a" * 32
+        assert recovery_generation(config) == "b" * 32
+        assert ensure.call_count == 2
+
+    with (
+        patch("workshop.time.sleep"),
+        patch(
+            "workshop.invoke",
+            side_effect=[
+                (429, {}),
+                (409, {"code": "busy"}),
+                (
+                    200,
+                    {"state": "RUNNING", "cpu": 16, "memoryGiB": 32, "baking": False},
+                ),
+            ],
+        ) as invoke,
+    ):
+        assert maintenance(config, "status", []) == 0
+        assert invoke.call_count == 3
 
 
 if __name__ == "__main__":

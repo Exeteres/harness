@@ -10,17 +10,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1797199447,
-        "narHash": "sha256-IDaVuoXz9yvRokimuSQEVH/lqjpSmW7dDcVfDe2ltfY=",
+        "lastModified": 1798456448,
+        "narHash": "sha256-siHXFw+OzKaSNV+P/Rf31vTa88WEkR8OLu4l9nI2scY=",
         "owner": "mocki-toki",
         "repo": "exetrouter",
-        "rev": "7927907eb0b33da75ea22ba970bdd12f068fff18",
+        "rev": "00154f66d9d401514ee9feb805604e2c38499cc5",
         "type": "github"
       },
       "original": {
         "owner": "mocki-toki",
+        "ref": "v0.16.0",
         "repo": "exetrouter",
-        "rev": "7927907eb0b33da75ea22ba970bdd12f068fff18",
         "type": "github"
       }
     },

@@ -12,8 +12,14 @@ desktop: {
     ) {}
     config.programs.opencode.settings.plugins;
   connection = managedPlugin.options or {};
+  profilePath =
+    if exr.connection == "default"
+    then "exr/config.json"
+    else "exr/connections/${exr.connection}.json";
+  dashboardBinary = connection.exrBinary or (lib.getExe' config.programs.exetrouter.package "exr");
+  dashboardConfig = connection.exrConfig or "${config.xdg.configHome}/${profilePath}";
   dashboardClient = pkgs.writeShellScript "exr-rune-client" ''
-    exec ${lib.escapeShellArg connection.exrBinary} --config ${lib.escapeShellArg connection.exrConfig} "$@"
+    exec ${lib.escapeShellArg dashboardBinary} --config ${lib.escapeShellArg dashboardConfig} "$@"
   '';
 in {
   options.programs.harness.desktop.enable = lib.mkOption {
@@ -25,7 +31,7 @@ in {
     home.packages = [
       (desktop.override ({opencode = config.programs.opencode.package;}
         // lib.optionalAttrs (!cfg.workboard.enable) {workboard = null;}
-        // lib.optionalAttrs ((exr.enable or false) && connection ? exrBinary && connection ? exrConfig) {
+        // lib.optionalAttrs (exr.enable or false) {
           inherit dashboardClient;
         }))
     ];

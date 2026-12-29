@@ -103,8 +103,8 @@ in {
   '';
   without-workboard = pkgs.runCommand "harness-without-workboard" {nativeBuildInputs = [pkgs.jq];} ''
     jq -e '.plugins | all(.[]; tostring | contains("workboard") | not)' ${withoutBoard.home-files}/.config/opencode/opencode.json
-    test ! -e ${withoutBoard.home.path}/share/opencode-rune/plugins/workboard
-    test -s ${withoutBoard.home.path}/share/opencode-rune/plugins/exetrouter-dashboard/plugin.toml
+    test ! -e ${withoutBoard.home.path}/share/opencode/plugins/workboard
+    test -s ${withoutBoard.home.path}/share/opencode/plugins/exetrouter-dashboard/plugin.toml
     touch "$out"
   '';
   cli = assert !disabled.programs.opencode.enable;
@@ -124,6 +124,14 @@ in {
         test -s "$config/skills/openspec-$skill/SKILL.md"
       done
       cmp ${../assets/_AGENTS.md} "$config/AGENTS.md"
+      for agent in coordinator coordinator-complex; do
+        grep -Fx 'mode: primary' "$config/agents/$agent.md"
+        grep -F 'Use `explore`' "$config/agents/$agent.md"
+        grep -F 'Read and edit documentation yourself' "$config/agents/$agent.md"
+        grep -F 'Workers may update documentation affected by their own work.' "$config/agents/$agent.md"
+      done
+      grep -F 'when `general` has demonstrated' "$config/agents/coordinator.md"
+      grep -F 'Use `complex` for every other delegated task' "$config/agents/coordinator-complex.md"
       jq -e '.default_agent == "plan" and (.plugins | length == 2 and any(contains("exetrouter-opencode-server")))' "$config/opencode.json"
       workboard=$(jq -er '.plugins[] | select(contains("opencode-workboard-plugin"))' "$config/opencode.json")
       jq -e '.git.enable and .providers == {} and (.autoOpen | not)' "$workboard/server/review.json"
@@ -135,11 +143,11 @@ in {
     jq -e '
       .plugins | length == 2 and
         any(.[] | objects; (.package | contains("exetrouter-opencode-server")) and
-          .options.exrConfig == "/home/harness/.config/exr/connections/selected.json")
+          .options.transport == "websocket" and .options.baseURL == "http://127.0.0.1:8787/v1")
     ' "$config/opencode.json"
     workboard=$(jq -er '.plugins[] | strings | select(contains("opencode-workboard-plugin"))' "$config/opencode.json")
     jq -e '.providers.example == {command:["/run/example-provider", "arg with spaces"],timeoutMs:30000,maxOutputBytes:16777216}' "$workboard/server/review.json"
-    plugins="$profile/share/opencode-rune/plugins"
+    plugins="$profile/share/opencode/plugins"
     for name in exetrouter-dashboard workboard; do
       grep -Fx "id = \"$name\"" "$plugins/$name/plugin.toml"
       test -s "$plugins/$name/init.js"
@@ -147,6 +155,9 @@ in {
     grep -F -- '--plugin-dir' "$profile/bin/opencode-desktop"
     grep -F EXR_RUNE_BINARY "$profile/bin/opencode-desktop"
     test -x "$profile/bin/opencode-desktop"
+    export HOME="$TMPDIR/home"
+    mkdir -p "$HOME"
+    "$profile/share/opencode/opencode-cli" --version
     test -x "$profile/bin/opencode"
     find -L "$profile/share/applications" -name '*.desktop' -exec grep -l 'Exec=.*opencode-desktop' {} + | grep .
     touch "$out"

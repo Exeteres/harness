@@ -8,7 +8,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     exetrouter = {
-      url = "github:mocki-toki/exetrouter/7927907eb0b33da75ea22ba970bdd12f068fff18";
+      url = "github:mocki-toki/exetrouter/v0.16.0";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.home-manager.follows = "home-manager";
     };
@@ -34,7 +34,7 @@
     cli = pkgs.callPackage ./nix/packages/opencode.nix {};
     dashboard = pkgs.callPackage ./plugins/exetrouter/desktop.nix {inherit exetrouter;};
     workboard = import ./plugins/workboard/desktop.nix {inherit pkgs;};
-    desktop = pkgs.callPackage ./nix/packages/opencode-rune.nix {
+    desktop = pkgs.callPackage ./nix/packages/opencode-desktop.nix {
       opencode = cli;
       inherit dashboard workboard;
     };
@@ -52,7 +52,7 @@
     packages.${system} = {
       opencode = cli;
       workshop = import ./workshop/package.nix {inherit pkgs;};
-      opencode-rune = desktop;
+      opencode-desktop = desktop;
       exetrouter-opencode-plugin = exrPlugin;
       exetrouter-dashboard = dashboard;
       workboard-opencode-plugin = import ./plugins/workboard {inherit pkgs;};

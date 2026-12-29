@@ -1,7 +1,8 @@
 {
   pkgs,
   configFile ? null,
-  requestBucket ? null,
+  endpoint ? null,
+  operatorAccount ? null,
   ycPackage ? pkgs.yandex-cloud,
 }: let
   python = pkgs.python3.withPackages (ps: [ps.cryptography ps.pathspec]);
@@ -24,10 +25,11 @@
   '';
   workshop = pkgs.writeShellApplication {
     name = "workshop";
-    runtimeInputs = [pkgs.openssh pkgs.rsync pkgs.git pkgs.gh] ++ pkgs.lib.optional (ycPackage != null) ycPackage;
+    runtimeInputs = [pkgs.openssh pkgs.rsync pkgs.git pkgs.gh pkgs.keyutils] ++ pkgs.lib.optional (ycPackage != null) ycPackage;
     text = ''
       ${pkgs.lib.optionalString (configFile != null) "export WORKSHOP_CONFIG=${pkgs.lib.escapeShellArg configFile}"}
-      ${pkgs.lib.optionalString (requestBucket != null) "export WORKSHOP_REQUEST_BUCKET=${pkgs.lib.escapeShellArg requestBucket}"}
+      ${pkgs.lib.optionalString (endpoint != null) "export WORKSHOP_ENDPOINT=${pkgs.lib.escapeShellArg endpoint}"}
+      ${pkgs.lib.optionalString (operatorAccount != null) "export WORKSHOP_OPERATOR_ACCOUNT=${pkgs.lib.escapeShellArg operatorAccount}"}
       exec ${python}/bin/python ${sources}/workshop.py "$@"
     '';
   };

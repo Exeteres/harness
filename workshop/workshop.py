@@ -37,20 +37,26 @@ def load_config():
         config = json.loads(path.read_bytes())
     except (OSError, ValueError):
         sys.exit(f"Workshop: cannot read JSON configuration at {path}")
-    if isinstance(config, dict) and os.getenv("WORKSHOP_REQUEST_BUCKET"):
-        config["requestBucket"] = os.environ["WORKSHOP_REQUEST_BUCKET"]
-    required = {"login", "requestBucket", "organizationId"}
+    if isinstance(config, dict):
+        for key, env in (
+            ("endpoint", "WORKSHOP_ENDPOINT"),
+            ("operatorAccount", "WORKSHOP_OPERATOR_ACCOUNT"),
+        ):
+            if os.getenv(env):
+                config[key] = os.environ[env]
+    required = {"login", "endpoint", "operatorAccount", "organizationId"}
     if (
         not isinstance(config, dict)
         or not required <= config.keys()
-        or not re.fullmatch(r"[a-z0-9-]+", str(config["requestBucket"]))
+        or not re.fullmatch(r"https://[a-z0-9.-]+/workshop/v1", str(config["endpoint"]))
+        or not re.fullmatch(r"[a-z0-9]+", str(config["operatorAccount"]))
         or not all(
             isinstance(config[k], str) and config[k].strip()
             for k in required | ({"ycProfile"} & config.keys())
         )
     ):
         sys.exit(
-            "Workshop: expected login, requestBucket, organizationId and optional ycProfile strings"
+            "Workshop: expected login, HTTPS endpoint, operatorAccount, organizationId and optional ycProfile"
         )
     return config
 
@@ -59,49 +65,100 @@ def yc(config):
     return ["yc", "--profile", config["ycProfile"]] if "ycProfile" in config else ["yc"]
 
 
-def invoke(config, path, **params):
-    token = (
-        subprocess.check_output([*yc(config), "iam", "create-token"], timeout=15)
-        .decode()
-        .strip()
-    )
-    url = f"https://storage.yandexcloud.net/{config['requestBucket']}/rpc/{int(time.time())}-{secrets.token_hex(16)}"
-    headers = {"Authorization": "Bearer " + token}
-    body = json.dumps(
-        {"request": {"httpMethod": "POST", "path": path, **params}}
-    ).encode()
-    deadline = time.monotonic() + 30
-    try:
-        with urllib.request.urlopen(
-            urllib.request.Request(
-                url, data=body, method="PUT", headers={**headers, "If-None-Match": "*"}
-            ),
-            timeout=6,
-        ):
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def keyctl(*args, payload=None):
+    return subprocess.check_output(
+        ["keyctl", *args], input=payload, stderr=subprocess.DEVNULL, timeout=1
+    ).strip()
+
+
+def operator_token(config):
+    # Keep only audience-bound ID tokens in the per-user kernel keyring. A
+    # profile switch or login change invalidates the lookup. Sandboxes without
+    # keyrings and clients with custom YC environments mint a fresh token.
+    endpoint = config["endpoint"]
+    key = None
+    if not any(k.startswith("YC_") for k in os.environ):
+        try:
+            path = Path.home() / ".config/yandex-cloud/config.yaml"
+            stamp = path.stat()
+            scope = [
+                os.getuid(),
+                endpoint,
+                config["operatorAccount"],
+                config.get("ycProfile"),
+                str(path),
+                stamp.st_ino,
+                stamp.st_mtime_ns,
+            ]
+            key = "workshop:" + hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+            serial = keyctl("search", "@u", "user", key)
+            cached = keyctl("pipe", serial)
+            if cached:
+                return cached.decode()
+        except (OSError, subprocess.SubprocessError):
             pass
-        while time.monotonic() < deadline:
-            time.sleep(0.35)
-            with urllib.request.urlopen(
-                urllib.request.Request(url, headers=headers), timeout=6
-            ) as result:
-                envelope = json.load(result).get("response")
-            if envelope:
-                return envelope["statusCode"], json.loads(envelope["body"])
+    try:
+        token = subprocess.check_output(
+            [
+                *yc(config),
+                "iam",
+                "create-id-token",
+                "--subject-id",
+                config["operatorAccount"],
+                "--audience",
+                endpoint,
+            ],
+            timeout=15,
+        ).strip()
+    except subprocess.CalledProcessError:
+        sys.exit(
+            "Workshop: cannot obtain Workshop ID token; check YC login and operator permissions"
+        )
+    if key:
+        try:
+            serial = keyctl("padd", "user", key, "@u", payload=token)
+            try:
+                keyctl("timeout", serial, "120")
+            except (OSError, subprocess.SubprocessError):
+                keyctl("unlink", serial, "@u")
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return token.decode()
+
+
+def request(config, path, data=None):
+    endpoint = config["endpoint"]
+    token = operator_token(config)
+    req = urllib.request.Request(
+        endpoint + path,
+        data=data,
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+        },
+    )
+    return urllib.request.build_opener(NoRedirect()).open(req, timeout=15)
+
+
+def invoke(config, path, **params):
+    try:
+        data = json.dumps(params).encode() if path in ("/reboot", "/ensure") else None
+        with request(config, path, data) as result:
+            return result.status, json.load(result)
     except urllib.error.HTTPError as error:
         if error.code in (401, 403):
-            sys.exit("Workshop: check YC login and request bucket permissions")
-        return 503, {"code": "controller unavailable"}
-    except OSError:
-        return 503, {"code": "controller unavailable"}
-    finally:
+            sys.exit("Workshop: check YC login and operator permissions")
         try:
-            with urllib.request.urlopen(
-                urllib.request.Request(url, headers=headers, method="DELETE"), timeout=4
-            ):
-                pass
-        except OSError:
-            pass  # The controller also expires abandoned requests.
-    raise subprocess.TimeoutExpired("Workshop controller", 30)
+            return error.code, json.load(error)
+        except (ValueError, OSError):
+            return error.code, {"code": "controller unavailable"}
+    except (OSError, ValueError):
+        return 503, {"code": "controller unavailable"}
 
 
 def show_jobs(jobs, draining):
@@ -133,8 +190,11 @@ def maintenance(config, action, args):
         parser.add_argument("--memory", required=True, metavar="NGiB")
         parser.add_argument("--now", action="store_true")
         parser.add_argument("--dry-run", action="store_true")
+    if action == "status":
+        parser.add_argument("--watch", action="store_true")
     opts = parser.parse_args(args)
-    # Retry only the read. A lost response to /reboot is ambiguous.
+    if action == "status" and opts.watch:
+        return watch_status(config)
     for delay in (0, 0.4, 1, 2, 4):
         if delay:
             time.sleep(delay + secrets.randbelow(500) / 1000)
@@ -142,10 +202,37 @@ def maintenance(config, action, args):
             status, info = invoke(config, "/status")
         except subprocess.TimeoutExpired:
             sys.exit("Workshop status: controller timed out")
-        if status != 429 and info.get("code") != "busy":
+        if status not in (429, 502, 503, 504):
             break
     if status != 200:
         sys.exit("Workshop status: " + info["code"])
+    show_status(info)
+    if action == "status":
+        return 0
+    return schedule(config, info, opts, parser)
+
+
+def watch_status(config):
+    try:
+        with request(config, "/events") as stream:
+            for line in stream:
+                if line.startswith(b"data: "):
+                    show_status(json.loads(line[6:]))
+                    sys.stdout.flush()
+    except BrokenPipeError:
+        sys.stdout = None
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        sys.exit("Workshop: event stream unavailable; check workshop status")
+    return 0
+
+
+def show_status(info):
+    if "code" in info:
+        print("Workshop:", info["code"])
+        return
     plan = info.get("maintenance")
     print(f"Worker: {info['state']} {info['cpu']} vCPU / {info['memoryGiB']} GiB")
     if plan:
@@ -159,16 +246,27 @@ def maintenance(config, action, args):
         show_jobs(jobs, bool(plan))
     if info["baking"]:
         print("Image builder active; maintenance waits for it to finish.")
-    if action == "status":
-        return 0
-    if plan or info["state"] != "RUNNING":
-        sys.exit("Workshop: worker is not available for a new reboot")
+    if "ageMs" in info:
+        print(f"Observed: {info['ageMs'] / 1000:.1f}s ago")
+
+
+def schedule(config, info, opts, parser):
     match = re.fullmatch(r"(\d+)GiB", opts.memory, re.IGNORECASE)
     memory = int(match[1]) if match else 0
     if opts.cpu not in range(2, 97, 2) or not max(8, opts.cpu) <= memory <= min(
         640, 8 * opts.cpu
     ):
         parser.error("Expected an even CPU count and supported memory in GiB")
+    plan = info.get("maintenance")
+    if plan and (plan["cpu"], plan["memoryGiB"], plan["now"]) == (
+        opts.cpu,
+        memory,
+        opts.now,
+    ):
+        print("Reboot already scheduled:", plan["id"])
+        return 0
+    if plan or info["state"] != "RUNNING":
+        sys.exit("Workshop: worker is not available for a new reboot")
     limits = json.loads(
         subprocess.check_output(
             [
@@ -204,20 +302,33 @@ def maintenance(config, action, args):
     )
     if opts.dry_run:
         return 0
-    try:
-        code, result = invoke(
-            config,
-            "/reboot",
-            generation=info["generation"],
-            cpu=opts.cpu,
-            memoryGiB=memory,
-            now=opts.now,
+    request_id = secrets.token_hex(16)
+    for delay in (0, 0.5, 1):
+        if delay:
+            time.sleep(delay)
+        try:
+            code, result = invoke(
+                config,
+                "/reboot",
+                id=request_id,
+                generation=info["generation"],
+                cpu=opts.cpu,
+                memoryGiB=memory,
+                now=opts.now,
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        if code < 500:
+            break
+    else:
+        sys.exit(
+            f"Workshop: scheduling uncertain ({request_id}); check workshop status"
         )
-    except subprocess.TimeoutExpired:
-        sys.exit("Workshop: scheduling uncertain; check workshop status")
     if code != 202:
         sys.exit(f"Workshop: {result['code']}; check workshop status")
-    print("Reboot scheduled. Check workshop status for progress.")
+    print(
+        f"Reboot {result['id']}: {result['phase']}. Check workshop status --watch for progress."
+    )
     return 0
 
 
@@ -641,7 +752,7 @@ def dispatch(args, stack, resume=None):
     if args and args[0] in ("-h", "--help"):
         print(
             "workshop [-i] [--priority=high|normal|low] [command ...]\n"
-            "workshop status | reboot --cpu N --memory NGiB [--dry-run] [--now]\n"
+            "workshop status [--watch] | reboot --cpu N --memory NGiB [--dry-run] [--now]\n"
             "workshop queue [--slots N | --reset]\n"
             "workshop sync [DIR]\n"
             "  sync and run --sync include Git HEAD history and index at checkout roots; --workspace reuses the last sync.\n"

@@ -9,10 +9,15 @@
 in {
   options.programs.harness.workshop = {
     enable = lib.mkEnableOption "the Workshop client and agent instructions";
-    requestBucket = lib.mkOption {
-      type = lib.types.nullOr (lib.types.strMatching "[a-z0-9-]+");
+    endpoint = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "https://[a-z0-9.-]+/workshop/v1");
       default = null;
-      description = "Private IAM-only Workshop request bucket.";
+      description = "Workshop HTTPS API and ID token audience.";
+    };
+    operatorAccount = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "[a-z0-9]+");
+      default = null;
+      description = "YC service account used only for Workshop ID tokens.";
     };
     configFile = lib.mkOption {
       type = lib.types.nullOr (lib.types.strMatching "/.+");
@@ -30,7 +35,7 @@ in {
     home.packages = [
       (import ./package.nix {
         inherit pkgs;
-        inherit (cfg) configFile ycPackage requestBucket;
+        inherit (cfg) configFile ycPackage endpoint operatorAccount;
       })
     ];
     programs.harness.settings.instructions = ["${guidance}/workshop/guidance.md"];

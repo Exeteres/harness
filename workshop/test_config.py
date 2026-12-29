@@ -41,7 +41,12 @@ def check(base):
     channels = []
     for login, profile in [("alice", None), ("bob", "team")]:
         path = base / login
-        data = {"requestBucket": "example", "organizationId": "example", "login": login}
+        data = {
+            "endpoint": "https://example.net/workshop/v1",
+            "operatorAccount": "example",
+            "organizationId": "example",
+            "login": login,
+        }
         if profile:
             data["ycProfile"] = profile
         path.write_text(json.dumps(data))
@@ -79,7 +84,7 @@ def check(base):
             "workshop.invoke",
             side_effect=[
                 (429, {}),
-                (409, {"code": "busy"}),
+                (503, {"code": "unavailable"}),
                 (
                     200,
                     {"state": "RUNNING", "cpu": 16, "memoryGiB": 32, "baking": False},

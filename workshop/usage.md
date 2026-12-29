@@ -23,10 +23,11 @@ as `harness.packages.x86_64-linux.workshop` without the agent instructions.
 
 ## Connect a teammate
 
-The operator supplies the private request bucket and organization ID. Each user
-needs their own YC authentication, `storage.editor` on that dedicated bucket,
-and OS Login access to the worker. Only trusted operators should have this access.
-The Home Manager `requestBucket` setting overrides the runtime JSON. The reference
+The operator supplies the HTTPS endpoint, operator service account and organization ID.
+Each user needs YC authentication, `iam.serviceAccounts.tokenCreator` on that
+dedicated, otherwise unprivileged account, and OS Login access to the worker.
+Only trusted operators should have this access. Home Manager `endpoint` and
+`operatorAccount` override the runtime JSON. The reference
 deployment grants `compute.osLogin` and `resource-manager.auditor` on the worker
 folder. Installing the client does not grant cloud access.
 
@@ -37,7 +38,8 @@ the Nix store. Example with placeholder identifiers:
 
 ```json
 {
-  "requestBucket": "workshop-rpc-example",
+  "endpoint": "https://example.net/workshop/v1",
+  "operatorAccount": "example",
   "organizationId": "cloud-organization-id",
   "login": "alice",
   "ycProfile": "engineering"
@@ -46,7 +48,10 @@ the Nix store. Example with placeholder identifiers:
 
 `login` is the user's OS Login name. Omit `ycProfile` to use the current YC
 profile. The selected profile is used for both controller invocation and SSH
-certificate issuance. Keep credentials in the local YC and GitHub CLI stores.
+certificate issuance. The CLI reuses an audience-bound ID token in the Linux
+per-user keyring for up to two minutes when the default YC configuration file
+is available and there are no `YC_*` environment overrides. Without a keyring
+it requests a fresh token. Keep credentials in the local YC and GitHub CLI stores.
 Test access with `workshop git --version`. Run `workshop` from a terminal to
 open an interactive login shell. Piped input stays non-interactive. Use `-i`
 to request a terminal for an explicit command, such as `workshop -i bash`.
@@ -79,7 +84,8 @@ user request, use `workshop queue --slots N` (1–128) to change concurrency for
 this boot or `workshop queue --reset` to restore the default. Increasing slots
 allows immediate admission; reducing them lets running jobs finish.
 
-`workshop status` shows worker sizing, maintenance progress, running build and
+`workshop status --watch` streams updates until interrupted. `workshop status`
+shows the age of the observation, worker sizing, maintenance progress, running build and
 benchmark names, queue counts and named CPU leases. Passive services do not
 block a reboot and are omitted. Only on explicit
 user request, use `workshop reboot --cpu 32 --memory 64GiB` to schedule a

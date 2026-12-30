@@ -46,8 +46,8 @@ downloaded source. Never copy tokens, SSH agents or local Git configuration.
 
 Use unique service names and checkout paths across the shared worker. Prefix
 service names with your login. Start ready work immediately. Trust Workshop's
-default scheduling: `workshop run` admits three builds or test jobs at a time by default
-across the worker. Submit parallel jobs immediately; systemd queues excess
+configured scheduling: `workshop run` shares a persistent build limit across
+the worker. Submit parallel jobs immediately; systemd queues excess
 starts automatically, FIFO within each priority after sync. Use the original
 name for `workshop wait NAME` and cancellation. Use plain
 commands or `workshop run --light` for short diagnostics only, never to skip

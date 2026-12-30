@@ -8,6 +8,8 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+from receiver import configure_queue
+
 from workshop import (
     connect,
     load_config,
@@ -19,6 +21,23 @@ from workshop import (
 
 
 def check(base):
+    data = base / "persistent"
+    data.mkdir()
+    runtime = base / "runtime"
+    home = base / "home"
+    path = Path("systemd/user/workshop-active-build.slice.d/90-workshop-slots.conf")
+    (runtime / path).parent.mkdir(parents=True)
+    (runtime / path).write_text("old")
+    with patch.object(Path, "is_mount", return_value=True):
+        configure_queue("8", runtime, home, data)
+        assert not (runtime / path).exists()
+        assert (data / "queue-slots").read_text() == "8\n"
+        assert (
+            home / ".config" / path
+        ).read_text() == "[Slice]\nConcurrencySoftMax=8\n"
+        configure_queue("reset", runtime, home, data)
+        assert not (data / "queue-slots").exists()
+        assert not (home / ".config" / path).exists()
     report = StringIO()
     with redirect_stdout(report):
         show_jobs(

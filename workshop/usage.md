@@ -80,8 +80,9 @@ Raw commands and `--cwd` do not participate.
 ## Build queue
 
 `workshop queue` reports running, allowed and waiting builds. Only on explicit
-user request, use `workshop queue --slots N` (1–128) to change concurrency for
-this boot or `workshop queue --reset` to restore the default. Increasing slots
+user request, use `workshop queue --slots N` (1–128) to change concurrency or
+`workshop queue --reset` to restore the default. The selection survives reboots
+and worker replacement. Increasing slots
 allows immediate admission; reducing them lets running jobs finish.
 
 `workshop status --watch` streams updates until interrupted. `workshop status`

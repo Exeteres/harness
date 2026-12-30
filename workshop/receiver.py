@@ -407,24 +407,43 @@ def readers(state, wait):
             time.sleep(1)
 
 
+def configure_queue(setting, runtime, home, persistent):
+    # Keep a local copy for ordinary boots when the DATA mount is not yet
+    # available. New machines restore it from DATA before becoming ready.
+    relative = Path("systemd/user") / (BUILD_SLICE + ".d") / "90-workshop-slots.conf"
+    override = home / ".config" / relative
+    saved = persistent / "queue-slots"
+    if not persistent.is_mount():
+        raise ValueError("Workshop persistent storage is not mounted")
+    if setting == "reset":
+        saved.unlink(missing_ok=True)
+        override.unlink(missing_ok=True)
+    else:
+        slots = int(setting)
+        if not 1 <= slots <= 128:
+            raise ValueError("Invalid slot count")
+        override.parent.mkdir(parents=True, exist_ok=True)
+        temp = override.with_suffix(".tmp")
+        temp.write_text(f"[Slice]\nConcurrencySoftMax={slots}\n")
+        # GeeseFS uploads the single object on fsync. Do not rely on an
+        # asynchronous cross-object rename to publish a setting.
+        with saved.open("w") as stream:
+            stream.write(f"{slots}\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(override)
+    (runtime / relative).unlink(missing_ok=True)
+
+
 def queue(setting):
     ctl = ["systemctl", "--user"]
     root = Path(os.environ["XDG_RUNTIME_DIR"])
-    override = root / "systemd/user" / (BUILD_SLICE + ".d") / "90-workshop-slots.conf"
     with (root / "workshop-submit.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if setting != "show":
             if MAINTENANCE.exists():
                 raise ValueError("Reboot pending")
-            if setting == "reset":
-                override.unlink(missing_ok=True)
-            else:
-                if not 1 <= int(setting) <= 128:
-                    raise ValueError("Invalid slot count")
-                override.parent.mkdir(parents=True, exist_ok=True)
-                temp = override.with_suffix(".tmp")
-                temp.write_text(f"[Slice]\nConcurrencySoftMax={int(setting)}\n")
-                temp.replace(override)
+            configure_queue(setting, root, Path.home(), Path("/workshop/persistent"))
             subprocess.run([*ctl, "daemon-reload"], check=True, timeout=30)
         output = subprocess.check_output(
             [*ctl, "show", BUILD_SLICE, "-p", "ConcurrencySoftMax,NCurrentlyActive"],

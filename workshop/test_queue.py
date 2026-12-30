@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import receiver
 import wait
@@ -19,6 +20,18 @@ def ctl(*args):
 def check(root):
     prefix = f"wstest{os.getpid()}"
     lane = receiver.BUILD_SLICE = prefix + ".slice"
+    # Never touch Workshop DATA or the user's real configuration in this test.
+    persistent = root / "persistent"
+    persistent.mkdir()
+    configure = receiver.configure_queue
+
+    def isolated(setting, runtime, _home, _data):
+        with patch.object(Path, "is_mount", return_value=True):
+            configure(setting, root / "old-runtime", root, persistent)
+
+    # The test manager searches the runtime directory for the temporary slice.
+    (root / ".config").symlink_to(Path(os.environ["XDG_RUNTIME_DIR"]))
+    receiver.configure_queue = isolated
     (root / "manifest.json").write_text("{}")
 
     def submit(suffix, weight=100):

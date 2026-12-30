@@ -124,7 +124,12 @@ in {
         test -s "$config/skills/openspec-$skill/SKILL.md"
       done
       cmp ${../assets/_AGENTS.md} "$config/AGENTS.md"
+      jq -e --rawfile rules ${../assets/review.md} '
+        .commands.review | .subagent == false and .agent == null and
+        (.template | contains("$ARGUMENTS") and contains($rules))
+      ' "$config/opencode.json"
       for agent in coordinator coordinator-complex; do
+        grep -F 'Launch a fresh, independent `complex` subagent' "$config/agents/$agent.md"
         grep -Fx 'mode: primary' "$config/agents/$agent.md"
         grep -F 'Use `explore`' "$config/agents/$agent.md"
         grep -F 'Read and edit documentation yourself' "$config/agents/$agent.md"

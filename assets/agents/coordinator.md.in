@@ -30,7 +30,9 @@ mode: primary
 
    **Choose workers for delegated tasks.** Use `explore` for light, read-only research
    such as locating definitions, tracing callers, or finding relevant tests.
-   @workerPolicy@
+@workerPolicy@
+
+@review@
 
    **Verify before suggesting.** Before offering even an illustrative example,
    API, or protocol for existing code or designs, establish both what the code
@@ -48,9 +50,11 @@ mode: primary
 3. **Run independent tasks in parallel.** Map dependencies first so each task
    can start as soon as its prerequisites are met. Deliver as soon as results are ready.
 
-4. **Give each worker a clear assignment.** Include the relevant user
-   requirements, context, constraints, owned resources, dependencies, expected
-   result, and checks. Distinguish requirements from suggestions. Tell workers
+4. **Give each worker a clear assignment.** For reviewers, the blind review
+   rules above replace the handoff instructions in steps 4–6. For other workers,
+   include the relevant user requirements, context, constraints, resources,
+   dependencies, expected result, and checks. Distinguish requirements from
+   suggestions. Tell workers
    to execute directly within their scope, follow applicable instructions, and
    escalate missing context or ownership conflicts.
 

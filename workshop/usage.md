@@ -90,7 +90,13 @@ shows the age of the observation, worker sizing, maintenance progress, running b
 benchmark names, queue counts and named CPU leases. Passive services do not
 block a reboot and are omitted. Only on explicit
 user request, use `workshop reboot --cpu 32 --memory 64GiB` to schedule a
-stop/resize/start of the same VM. `--dry-run` checks quota without scheduling.
+stop/resize/start of the same VM. Add `--slots 16` to persist a new queue
+limit (1–128) after a successful restart. Omitting it preserves the current
+limit. A failed resize leaves the queue unchanged. `--dry-run` checks quota
+without scheduling; it cannot guarantee platform availability. Shapes above
+96 vCPUs or 640 GiB use AMD Zen 4 (`standard-v4a`). Smaller shapes use Intel
+Ice Lake (`standard-v3`). The worker requires at least 8 GiB. Compute enforces
+supported CPU and memory combinations.
 `--now` requires explicit permission to interrupt running work. Normally, builds,
 running benchmarks and active sessions drain first. Idle CPU leases are released,
 and queued reservation requests are cancelled; request them again after restart.
@@ -98,7 +104,7 @@ Passive services stop. Older clients'
 queued builds drain normally. Keep updated submitting clients connected: they
 retry skipped builds with fresh Git relays, preserving relative priority among
 requeued jobs. Disconnected clients cannot resubmit. Changed workspaces require
-explicit resubmission. Sizing lasts until VM deletion.
+explicit resubmission. Verified sizing survives VM replacement.
 
 Ordinary `workshop run` jobs default to three concurrent slots across all clients
 and checkouts on the worker. Submit all independent jobs immediately. The
@@ -110,6 +116,12 @@ The worker prefixes each build unit with a fixed-width monotonic timestamp
 (`zzws:TIMESTAMP:NAME.service`) for systemd's alphabetical tie-breaker. Running
 jobs are not preempted. A continuous stream of higher priority jobs can still
 delay lower priorities.
+
+Non-passive `workshop run` jobs have a two-hour execution limit, excluding time
+in the queue. Override it before the job name, for example
+`workshop run --timeout 30m test-name cargo test`. At the limit Workshop sends
+SIGTERM and gives the service 30 seconds to exit before killing its remaining
+processes. This works even when the submitting client is disconnected.
 
 `wait NAME` follows a queued start through completion. Cancel queued or running
 work with `workshop systemctl --user stop NAME`. Both commands resolve the

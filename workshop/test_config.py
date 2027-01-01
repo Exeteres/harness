@@ -114,6 +114,63 @@ def check(base):
         assert maintenance(config, "status", []) == 0
         assert invoke.call_count == 3
 
+    status = dict(
+        state="RUNNING",
+        cpu=64,
+        memoryGiB=64,
+        baking=False,
+        generation="one",
+        cloudId="cloud",
+        zone="zone",
+    )
+    quotas = {
+        "quota_limits": [
+            dict(quota_id="compute.instanceCores.count.zone", usage=64, limit=256),
+            dict(
+                quota_id="compute.instanceMemory.size.zone",
+                usage=64 << 30,
+                limit=2048 << 30,
+            ),
+        ]
+    }
+    args = ["--cpu", "128", "--memory", "1024GiB", "--slots", "16"]
+    with (
+        patch("workshop.subprocess.check_output", return_value=json.dumps(quotas)),
+        patch(
+            "workshop.invoke",
+            side_effect=[(200, status), (202, dict(id="one", phase="scheduled"))],
+        ) as invoke,
+    ):
+        assert maintenance(config, "reboot", args) == 0
+        assert invoke.call_args.args[1] == "/reboot"
+        assert invoke.call_args.kwargs["slots"] == 16
+        assert invoke.call_args.kwargs["memoryGiB"] == 1024
+    with patch(
+        "workshop.invoke",
+        return_value=(
+            200,
+            dict(
+                status,
+                maintenance=dict(
+                    id="one",
+                    phase="scheduled",
+                    cpu=128,
+                    memoryGiB=1024,
+                    slots=16,
+                    now=False,
+                ),
+            ),
+        ),
+    ) as invoke:
+        assert maintenance(config, "reboot", args) == 0
+        try:
+            maintenance(config, "reboot", args[:-2])
+        except SystemExit as error:
+            assert "not available" in str(error)
+        else:
+            raise AssertionError("distinct queue targets coalesced")
+        assert invoke.call_count == 2
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:

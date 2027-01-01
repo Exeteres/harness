@@ -188,6 +188,12 @@ def maintenance(config, action, args):
     if action == "reboot":
         parser.add_argument("--cpu", type=int, required=True)
         parser.add_argument("--memory", required=True, metavar="NGiB")
+        parser.add_argument(
+            "--slots",
+            type=int,
+            metavar="N",
+            help="persist N build slots after a successful reboot (1-128)",
+        )
         parser.add_argument("--now", action="store_true")
         parser.add_argument("--dry-run", action="store_true")
     if action == "status":
@@ -238,6 +244,7 @@ def show_status(info):
     if plan:
         print(
             f"Maintenance: {plan['phase']} → {plan['cpu']} vCPU / {plan['memoryGiB']} GiB"
+            + (f" / {plan['slots']} build slots" if plan.get("slots") else "")
         )
     elif info.get("lastReboot"):
         print("Last reboot:", info["lastReboot"]["phase"])
@@ -253,15 +260,16 @@ def show_status(info):
 def schedule(config, info, opts, parser):
     match = re.fullmatch(r"(\d+)GiB", opts.memory, re.IGNORECASE)
     memory = int(match[1]) if match else 0
-    if opts.cpu not in range(2, 97, 2) or not max(8, opts.cpu) <= memory <= min(
-        640, 8 * opts.cpu
-    ):
-        parser.error("Expected an even CPU count and supported memory in GiB")
+    if opts.cpu < 1 or memory < 8:
+        parser.error("Expected a positive CPU count and at least 8 GiB for the worker")
+    if opts.slots is not None and not 1 <= opts.slots <= 128:
+        parser.error("Expected 1 to 128 build slots")
     plan = info.get("maintenance")
-    if plan and (plan["cpu"], plan["memoryGiB"], plan["now"]) == (
+    if plan and (plan["cpu"], plan["memoryGiB"], plan["now"], plan.get("slots")) == (
         opts.cpu,
         memory,
         opts.now,
+        opts.slots,
     ):
         print("Reboot already scheduled:", plan["id"])
         return 0
@@ -296,9 +304,11 @@ def schedule(config, info, opts, parser):
             0, int(quota["usage"]) - current - (builder if info["baking"] else 0)
         ) > int(quota["limit"]):
             sys.exit("Workshop: insufficient quota for " + key)
+    platform = "standard-v4a" if opts.cpu > 96 or memory > 640 else "standard-v3"
     print(
-        f"Target: {opts.cpu} vCPU / {memory} GiB; "
+        f"Target: {opts.cpu} vCPU / {memory} GiB ({platform}); "
         + ("interrupt active jobs" if opts.now else "drain active jobs")
+        + (f"; set {opts.slots} build slots after reboot" if opts.slots else "")
     )
     if opts.dry_run:
         return 0
@@ -315,6 +325,7 @@ def schedule(config, info, opts, parser):
                 cpu=opts.cpu,
                 memoryGiB=memory,
                 now=opts.now,
+                **({"slots": opts.slots} if opts.slots is not None else {}),
             )
         except subprocess.TimeoutExpired:
             continue
@@ -650,6 +661,12 @@ def reservation_command(config, action, args):
 def run_options(args):
     parser = argparse.ArgumentParser(prog="workshop run", allow_abbrev=False)
     parser.add_argument("--priority", choices=WEIGHTS)
+    parser.add_argument(
+        "--timeout",
+        type=run_timeout,
+        metavar="DURATION",
+        help="Execution limit (e.g. 30m or 4h; default 2h)",
+    )
     lane = parser.add_mutually_exclusive_group()
     lane.add_argument("--passive", action="store_true")
     lane.add_argument("--reserve-cores", type=int, choices=range(1, 5))
@@ -683,12 +700,24 @@ def run_options(args):
         parser.error("Expected a program")
     if opts.passive and opts.download:
         parser.error("Detached services cannot collect output on completion")
+    if opts.passive and opts.timeout is not None:
+        parser.error("--timeout is for non-passive jobs")
     opts.root = opts.sync or opts.workspace
     if opts.root:
         if opts.upload:
             parser.error("Use --upload separately from workspace synchronization")
         opts.cwd = str(opts.root)
     return opts
+
+
+def run_timeout(value):
+    match = re.fullmatch(r"([1-9][0-9]{0,8})([smh]?)", value)
+    if not match:
+        raise argparse.ArgumentTypeError(
+            "Expected positive seconds, minutes (m), or hours (h)"
+        )
+    count, unit = match.groups()
+    return int(count) * {"": 1, "s": 1, "m": 60, "h": 3600}[unit]
 
 
 class Postponed(Exception):
@@ -752,7 +781,7 @@ def dispatch(args, stack, resume=None):
     if args and args[0] in ("-h", "--help"):
         print(
             "workshop [-i] [--priority=high|normal|low] [command ...]\n"
-            "workshop status [--watch] | reboot --cpu N --memory NGiB [--dry-run] [--now]\n"
+            "workshop status [--watch] | reboot --cpu N --memory NGiB [--slots N] [--dry-run] [--now]\n"
             "workshop queue [--slots N | --reset]\n"
             "workshop sync [DIR]\n"
             "  sync and run --sync include Git HEAD history and index at checkout roots; --workspace reuses the last sync.\n"
@@ -869,6 +898,15 @@ def dispatch(args, stack, resume=None):
                 *("--setenv=" + item for item in env),
                 "--quiet",
                 *scheduling_options,
+                *(
+                    []
+                    if opts.passive
+                    else [
+                        f"--property=RuntimeMaxSec={opts.timeout or 7200}",
+                        "--property=TimeoutStopSec=30",
+                        "--property=KillMode=control-group",
+                    ]
+                ),
                 f"--property=CPUWeight={WEIGHTS[priority]}",
                 f"--property=IOWeight={WEIGHTS[priority]}",
                 "--property=OOMPolicy=kill",
